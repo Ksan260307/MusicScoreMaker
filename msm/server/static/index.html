@@ -7,6 +7,8 @@
 <link rel="icon" href="data:,">
 <link rel="stylesheet" href="/static/style.css">
 <!--OSMD-->
+<script src="/static/player.js" defer></script>
+<script src="/static/editor.js" defer></script>
 <script src="/static/app.js" defer></script>
 </head>
 <body>
@@ -36,6 +38,7 @@
         <span class="dz-sub" id="dz-sub">MP3 / WAV / FLAC / M4A / MP4 / MIDI など。保存した解析結果・編曲の JSON も開けます。</span>
         <span class="dz-file hidden" id="dz-file"></span>
       </label>
+      <div class="hidden" id="file-player" aria-label="選んだ MIDI ファイルの試聴"></div>
     </div>
     <div class="tab-panel hidden" data-panel="url">
       <label class="field">
@@ -123,6 +126,9 @@
       <p class="note hidden" id="demucs-note"></p>
     </details>
 
+    <label class="check claude-refine"><input type="checkbox" id="opt-claude-refine" checked>
+      解析後に Claude で手直しする <span class="muted" id="claude-refine-note"></span></label>
+
     <div class="actions">
       <span class="error" id="input-error" role="alert"></span>
       <button type="button" class="primary" id="btn-analyze">解析を開始</button>
@@ -200,10 +206,16 @@
         <h2 id="score-title"></h2>
         <div class="meta" id="score-meta"></div>
       </div>
-      <div class="downloads" id="score-downloads"></div>
+      <div class="score-actions">
+        <button type="button" class="ghost" id="btn-edit" aria-expanded="false">✎ 楽譜を編集</button>
+        <button type="button" class="ghost" id="btn-print">🖨 印刷</button>
+        <div class="downloads" id="score-downloads"></div>
+      </div>
     </div>
     <div class="chips" id="score-parts"></div>
     <ul class="warnings hidden" id="score-warnings"></ul>
+    <div id="score-player" aria-label="楽譜の MIDI を再生"></div>
+    <div class="hidden" id="score-editor" aria-label="楽譜の編集"></div>
     <div class="preview-bar">
       <span class="hint" id="preview-status"></span>
       <span class="zoom">
@@ -245,7 +257,7 @@
     </div>
     <p class="hint" id="ar-difficulty-text"></p>
     <p class="note cost">
-      Claude API を呼び出すと、お使いの Anthropic アカウントに利用料金が発生します（出力に誤りがあると自動修正のため追加で呼び出します）。
+      <span id="claude-cost">Claude を呼び出すと利用分が発生します</span>（出力に誤りがあると自動修正のため追加で呼び出します）。
       送信されるのは解析した音符・コードの情報とこの画面の指示だけで、音声ファイルやファイルの場所は送信しません。
     </p>
     <div class="actions">
@@ -261,6 +273,9 @@
   <p class="hint">サーバーを止めると履歴は消えます。必要な楽譜はダウンロードしておいてください。</p>
   <div id="history-list"></div>
 </aside>
+
+<!-- the score laid out on paper pages, shown only while printing (see printScore in app.js) -->
+<div id="print-area" aria-hidden="true"></div>
 
 <dialog id="dialog">
   <form method="dialog" class="dialog-body">

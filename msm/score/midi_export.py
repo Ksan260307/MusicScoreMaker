@@ -34,7 +34,9 @@ def score_to_midi(score: Score, path: str | Path, include_chord_charts: bool = F
             if channel == 9:
                 channel += 1
             channel = min(channel, 15)
-        voices = [v for v in part.voices if part.notation != "staff_tab" or v.staff == 1]
+        # a TAB staff under a staff repeats its notes: play the staff only
+        tab_copy = len(part.staves) > 1 and any(st.kind == "tab" for st in part.staves)
+        voices = [v for v in part.voices if not tab_copy or part.staves[v.staff - 1].kind != "tab"]
         msgs: list[tuple[int, int, mido.Message]] = []  # (abs tick, order, msg)
         for v in voices:
             for e in v.events:

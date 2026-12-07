@@ -3,8 +3,12 @@
 The request uses structured outputs (``output_config.format`` with :data:`ARRANGEMENT_SCHEMA`), so the
 reply is JSON of the right shape; :func:`compile_arrangement` then checks the music itself (ranges,
 bar numbers, note tokens). Problems go back to Claude in the same conversation for up to
-``max_repairs`` rounds. Credentials are resolved by the SDK (``ANTHROPIC_API_KEY`` or an ``ant auth login``
-profile); they are never read or logged here.
+``max_repairs`` rounds.
+
+Two backends (``ArrangeOptions.backend``): ``login`` (default) runs Claude Code headless with the user's
+Claude sign-in (login.py); ``api`` calls the Claude API with the anthropic SDK, whose credentials
+(``ANTHROPIC_API_KEY`` or an ``ant auth login`` profile) are resolved by the SDK. Credentials are never
+read or logged here.
 
 The generator is pluggable: tests use a fake one, so nothing here needs the network to be tested.
 """
@@ -17,6 +21,7 @@ from typing import Any, Callable, Protocol
 
 from .arrangement import (ARRANGEMENT_SCHEMA, Arrangement, CompiledArrangement, arrangement_result,
                           compile_arrangement)
+from .login import BACKENDS, ClaudeCliGenerator, claude_backend
 from .prompt import SYSTEM_PROMPT, ArrangeRequest, build_repair_message, build_user_message
 
 DEFAULT_MODEL = "claude-opus-5-5"
@@ -55,8 +60,11 @@ class ArrangeOptions:
     effort: str = DEFAULT_EFFORT
     max_tokens: int = DEFAULT_MAX_TOKENS
     max_repairs: int = 1
+    backend: str = field(default_factory=claude_backend)  # login (Claude sign-in) | api (API key)
 
     def validate(self) -> None:
+        if self.backend not in (*BACKENDS, "off"):  # off: only a given generator can be used
+            raise ValueError(f"backend は {', '.join(BACKENDS)} のいずれかで指定してください")
         if self.effort not in EFFORTS:
             raise ValueError(f"effort は {', '.join(EFFORTS)} のいずれかで指定してください")
         if not 1024 <= self.max_tokens <= 128_000:
@@ -165,6 +173,16 @@ def _api_error_message(e, anthropic, model: str) -> str:
     return f"Claude API の呼び出しに失敗しました: {e}"
 
 
+def make_generator(backend: str, model: str = DEFAULT_MODEL, effort: str = DEFAULT_EFFORT,
+                   max_tokens: int = DEFAULT_MAX_TOKENS) -> Generator:
+    """The generator of a backend: login = Claude Code with the user's sign-in, api = the Claude API."""
+    if backend == "api":
+        return AnthropicGenerator(model, effort, max_tokens)
+    if backend == "login":
+        return ClaudeCliGenerator(model, effort)
+    raise ArrangeError("Claude は無効になっています（MSM_CLAUDE_BACKEND=off）")
+
+
 # ----------------------------------------------------------------------------- arrange
 def arrange(result, request: ArrangeRequest | None = None, options: ArrangeOptions | None = None,
             generator: Generator | None = None, progress: ProgressFn | None = None) -> ArrangementOutcome:
@@ -176,7 +194,7 @@ def arrange(result, request: ArrangeRequest | None = None, options: ArrangeOptio
         options.validate()
     except (ValueError, KeyError) as e:
         raise ArrangeError(str(e).strip("\"'")) from None
-    gen = generator or AnthropicGenerator(options.model, options.effort, options.max_tokens)
+    gen = generator or make_generator(options.backend, options.model, options.effort, options.max_tokens)
     say = progress or (lambda _m: None)
 
     user = build_user_message(result, request)

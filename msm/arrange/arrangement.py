@@ -328,9 +328,9 @@ def _compile_part(p: ArrangedPart, index: int, arr: Arrangement, measures: int, 
         errors.append(f"{where}楽器 {p.instrument!r} は使えません（{', '.join(INSTRUMENTS)}）")
         return None
     notation = p.notation
-    if notation not in inst.notations:
+    if notation not in inst.arrangement_notations:
         issues.append(f"{where}{inst.name} は記譜法 {notation!r} に対応していないため {inst.default_notation} にしました"
-                      f"（対応: {', '.join(inst.notations)}）")
+                      f"（対応: {', '.join(inst.arrangement_notations)}）")
         notation = inst.default_notation
     role = p.role if p.role in ROLES else ""
     if inst.id == "drums":

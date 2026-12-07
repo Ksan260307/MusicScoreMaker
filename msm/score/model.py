@@ -154,6 +154,7 @@ class Score:
     warnings: list[str] = field(default_factory=list)
     source: dict = field(default_factory=dict)
     arranger: str = ""
+    edits: list[dict] = field(default_factory=list)  # manual edits applied after building (msm.score.edit)
 
     @property
     def ticks_per_beat(self) -> int:
@@ -179,4 +180,5 @@ class Score:
                 "tempo": round(self.tempo, 3), "ticks_per_quarter": TICKS_PER_QUARTER,
                 "ticks_per_bar": self.ticks_per_bar, "measure_count": self.measure_count,
                 "swing": self.swing, "chords": [c.to_dict(self.key) for c in self.chords],
-                "parts": [p.to_dict() for p in self.parts], "warnings": self.warnings, "source": self.source}
+                "parts": [p.to_dict() for p in self.parts], "warnings": self.warnings, "source": self.source,
+                **({"edits": self.edits} if self.edits else {})}

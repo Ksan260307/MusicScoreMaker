@@ -22,7 +22,7 @@ class PartConfig:
     id: str
     source: str  # track name, or "chords" for a chord chart
     instrument: str  # key of INSTRUMENTS
-    notation: str  # staff | tab | staff_tab | grand | percussion | chords
+    notation: str  # staff | tab | staff_tab | grand | percussion | chords | solo
     name: str = ""
     tuning: str | None = None
     capo: int = 0
@@ -32,7 +32,8 @@ class PartConfig:
     enabled: bool = True
     as_written: bool = False  # render the notes as written (arrangements): the difficulty then only
     #                           affects fingering, chord forms and chord symbols, never the notes
-    lower_source: str | None = None  # grand staff: track for the left hand (``source`` = right hand)
+    lower_source: str | None = None  # grand staff: track for the left hand (``source`` = right hand);
+    #                                   solo guitar: the bass track (``source`` = melody; none: chord roots)
 
     def validate(self, tracks: "set[str] | dict[str, str] | None" = None) -> None:
         """Raise ValueError (Japanese message) if the configuration cannot be rendered.
@@ -69,12 +70,12 @@ class PartConfig:
         if tracks is not None and self.source not in tracks and self.source not in PART_SOURCES_SPECIAL:
             raise ValueError(f"解析結果に存在しないパートです: {self.source}")
         if self.lower_source is not None:
-            if self.notation != "grand":
-                raise ValueError("左手のパート（lower_source）は大譜表（grand）でのみ指定できます")
+            if self.notation not in ("grand", "solo"):
+                raise ValueError("左手・ベースのパート（lower_source）は大譜表（grand）とソロギター（solo）でのみ指定できます")
             if tracks is not None and self.lower_source not in tracks:
                 raise ValueError(f"解析結果に存在しないパートです: {self.lower_source}")
             if isinstance(tracks, dict) and tracks.get(self.lower_source) == "drums":
-                raise ValueError("ドラムパートは左手のパートにできません")
+                raise ValueError("ドラムパートは左手・ベースのパートにできません")
         if isinstance(tracks, dict) and self.source in tracks:
             is_drum_track = tracks[self.source] == "drums"
             if is_drum_track != (self.instrument == "drums"):
@@ -118,18 +119,27 @@ def suggest_parts(tracks: list[SourceTrack], has_chords: bool = True) -> list[Pa
     counter = {"n": 0}
 
     def add(track: str, instrument: str, notation: str, name: str, reason: str, recommended: bool,
-            shift: int = 0, fit: float = 1.0, tuning: str | None = None, difficulty: int = 3):
+            shift: int = 0, fit: float = 1.0, tuning: str | None = None, difficulty: int = 3,
+            lower: str | None = None):
         counter["n"] += 1
         inst = get_instrument(instrument)
         cfg = PartConfig(id=f"p{counter['n']}", source=track, instrument=instrument, notation=notation, name=name,
                          tuning=tuning if tuning else (inst.tunings[0].id if inst.tunings else None),
-                         octave_shift=shift, difficulty=difficulty, enabled=recommended)
+                         octave_shift=shift, difficulty=difficulty, enabled=recommended, lower_source=lower)
         out.append(PartSuggestion(cfg, reason, fit, recommended))
 
     melody = [t for t in tracks if t.kind == "melody"]
     bass = [t for t in tracks if t.kind == "bass"]
     harmony = [t for t in tracks if t.kind == "harmony"]
     drums = [t for t in tracks if t.kind == "drums"]
+
+    def _solo(t: SourceTrack, basses: list[SourceTrack]) -> None:
+        lower = basses[0].name if basses else None
+        how = "ベースのパート" if lower else ("コード進行のルート音" if has_chords else "")
+        reason = "メロディ" + (f"と{how}" if how else "") + "を1本のアコースティックギターで弾けるようにまとめます"
+        if has_chords:
+            reason += "（難易度に応じてコードの音も加えます）"
+        add(t.name, "guitar", "solo", "ソロギター", reason, False, lower=lower)
 
     for i, t in enumerate(melody):
         main = i == 0
@@ -138,6 +148,8 @@ def suggest_parts(tracks: list[SourceTrack], has_chords: bool = True) -> list[Pa
         add(t.name, "voice", "staff", title, "主旋律を五線譜で記譜します", main, shift, fit)
         shift, fit = _fit(t, "guitar")
         add(t.name, "guitar", "staff_tab", "メロディ（ギター）", "主旋律をギターの五線譜＋TAB譜にします", False, shift, fit)
+        if main:
+            _solo(t, bass)
         shift, fit = _fit(t, "ukulele")
         add(t.name, "ukulele", "tab", "メロディ（ウクレレ）", "主旋律をウクレレTAB譜にします", False, shift, fit)
         for inst in ("flute", "violin", "alto_sax", "trumpet"):
@@ -157,6 +169,10 @@ def suggest_parts(tracks: list[SourceTrack], has_chords: bool = True) -> list[Pa
         add(t.name, inst, "tab", "ベース（TABのみ）", "TAB譜のみのベース譜", False, shift, fit)
         shift, fit = _fit(t, "cello")
         add(t.name, "cello", "staff", "ベース（チェロ）", "ベースラインをヘ音記号の五線譜にします", False, shift, fit)
+
+    if not melody:  # an instrumental: the top line of the accompaniment carries the tune
+        for t in harmony[:1]:
+            _solo(t, bass)
 
     for i, t in enumerate(harmony):
         main = i == 0

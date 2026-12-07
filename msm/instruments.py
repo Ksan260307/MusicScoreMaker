@@ -33,7 +33,7 @@ class Instrument:
     family: str  # keyboard | guitar | bass | ukulele | voice | strings | wind | brass | drums
     range: tuple[int, int]  # practical sounding range
     clef: str  # treble | bass | grand | treble_8vb | bass_8vb | percussion | alto
-    notations: tuple[str, ...]  # supported: staff, tab, staff_tab, grand, percussion, chords
+    notations: tuple[str, ...]  # supported: staff, tab, staff_tab, grand, percussion, chords, solo
     default_notation: str
     written_offset: int = 0
     tunings: tuple[Tuning, ...] = field(default_factory=tuple)
@@ -45,6 +45,11 @@ class Instrument:
     @property
     def is_fretted(self) -> bool:
         return bool(self.tunings)
+
+    @property
+    def arrangement_notations(self) -> tuple[str, ...]:
+        """Notations for parts written out note by note (Claude arrangements): no generated textures."""
+        return tuple(n for n in self.notations if n not in GENERATED_NOTATIONS)
 
     def tuning(self, tuning_id: str | None = None) -> Tuning | None:
         if not self.tunings:
@@ -102,7 +107,7 @@ INSTRUMENTS: dict[str, Instrument] = {i.id: i for i in [
     Instrument("voice", "ボーカル（メロディ）", "voice", (48, 84), "treble", ("staff", "chords"), "staff",
                gm_program=53),
     Instrument("guitar", "アコースティック/エレキギター", "guitar", (40, 88), "treble_8vb",
-               ("staff_tab", "tab", "staff", "chords"), "staff_tab", written_offset=12,
+               ("staff_tab", "tab", "staff", "solo", "chords"), "staff_tab", written_offset=12,
                tunings=GUITAR_TUNINGS, frets=22, max_polyphony=6, gm_program=25),
     Instrument("bass", "エレキベース（4弦）", "bass", (28, 67), "bass_8vb", ("staff_tab", "tab", "staff"),
                "staff_tab", written_offset=12, tunings=BASS4_TUNINGS, frets=21, max_polyphony=2, gm_program=33),
@@ -132,8 +137,9 @@ INSTRUMENTS: dict[str, Instrument] = {i.id: i for i in [
 
 NOTATION_LABELS = {
     "staff": "五線譜", "tab": "TAB譜", "staff_tab": "五線譜＋TAB譜", "grand": "大譜表（ピアノ譜）",
-    "percussion": "ドラム譜", "chords": "コード譜",
+    "percussion": "ドラム譜", "chords": "コード譜", "solo": "ソロギター（五線譜＋TAB譜）",
 }
+GENERATED_NOTATIONS = ("solo",)  # textures arranged from several tracks (melody + bass + chords)
 
 
 def get_instrument(instrument_id: str) -> Instrument:

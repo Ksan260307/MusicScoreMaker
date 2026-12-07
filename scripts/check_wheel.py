@@ -16,6 +16,8 @@ REQUIRED = [
     "msm/server/static/index.html",  # web UI
     "msm/server/static/app.js",
     "msm/server/static/style.css",
+    "msm/server/static/player.js",  # MIDI player (also copied into the project page)
+    "msm/server/static/editor.js",  # score editor
 ]
 FORBIDDEN_PARTS = ("tests/", "bench/", "pages/", "scripts/", ".github/")
 

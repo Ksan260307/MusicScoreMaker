@@ -37,7 +37,8 @@ from .quantize import QuantizeParams, quantize_chords, quantize_drums, quantize_
 from .rhythm import RhythmResult, analyze_rhythm
 from .separation import METHODS as SEPARATION_METHODS
 from .separation import STEM_LABELS, SeparationResult, separate
-from .tonal import ChordParams, KeyResult, estimate_key, recognize_chords, recognize_chords_from_notes
+from .tonal import (ChordParams, KeyResult, estimate_key, mean_polyphony, recognize_chords,
+                    recognize_chords_from_notes)
 from .transcribe import (
     MonoParams,
     TranscribeParams,
@@ -150,6 +151,7 @@ class AnalysisResult:
     warnings: list[str] = field(default_factory=list)
     timings: dict = field(default_factory=dict)
     stems: dict = field(default_factory=dict, repr=False)  # name -> mono audio at SR (not serialised)
+    refinement: dict = field(default_factory=dict)  # Claude's touch-up (msm.arrange.refine): summary, changes
 
     # ----------------------------------------------------------- accessors
     @property
@@ -184,6 +186,7 @@ class AnalysisResult:
             "part_suggestions": [p.to_dict() for p in self.part_suggestions()], "separation": self.separation,
             "engines": self.engines, "options": self.options, "warnings": self.warnings,
             "timings": {k: round(v, 3) for k, v in self.timings.items()},
+            **({"refinement": self.refinement} if self.refinement else {}),
         }
 
     @classmethod
@@ -198,7 +201,7 @@ class AnalysisResult:
             chord_chart=[QChord.from_dict(c) for c in d["chord_chart"]],
             tracks=[SourceTrack.from_dict(t) for t in d["tracks"]], separation=d.get("separation", {}),
             engines=d.get("engines", {}), options=d.get("options", {}), warnings=list(d.get("warnings", [])),
-            timings=dict(d.get("timings", {})))
+            timings=dict(d.get("timings", {})), refinement=dict(d.get("refinement") or {}))
 
     def save(self, path: str | Path) -> Path:
         p = Path(path)
@@ -375,11 +378,15 @@ def analyze_audio(audio: Audio, options: AnalysisOptions | None = None, progress
         notes, eng = poly(y, label, frac)
         return extract_line(_in_range(notes, *rng), mode, monophonic_source=True), eng
 
-    def split_bass(notes: list[NoteEvent], eng: str, stem: str, label: str, rms: float | None):
-        """Polyphonic notes -> harmony track + bass line derived from its lowest voice."""
+    def split_bass(notes: list[NoteEvent], eng: str, stem: str, label: str, rms: float | None, keep: bool = False):
+        """Polyphonic notes -> harmony track + bass line derived from its lowest voice.
+
+        ``keep``: the harmony track keeps the bass notes too (an unseparated source is usually one
+        instrument, e.g. a solo guitar, whose part needs its low notes); otherwise they move to the bass line.
+        """
         bass = monophonize(_in_range(notes, BASS_RANGE[0], 52), "bottom")
         in_bass = {(round(n.start, 3), n.pitch) for n in bass} if len(bass) >= 4 else set()
-        rest = [n for n in notes if (round(n.start, 3), n.pitch) not in in_bass]
+        rest = notes if keep else [n for n in notes if (round(n.start, 3), n.pitch) not in in_bass]
         if rest:
             tracks.append(_track(stem, "harmony", rest, label, stem, eng, duration, rms))
         if in_bass:
@@ -410,7 +417,7 @@ def analyze_audio(audio: Audio, options: AnalysisOptions | None = None, progress
                 tracks.append(_track(k, "harmony", notes, STEM_LABELS[k], k, eng, duration, stem_db[k]))
     else:
         notes, eng = poly(mix, "ミックス", 0.0)
-        split_bass(_in_range(notes, 23, 108), eng, "mix", "全体（ミックス）", mix_db)
+        split_bass(_in_range(notes, 23, 108), eng, "mix", "全体（ミックス）", mix_db, keep=True)
 
     # top line of the accompaniment as a melody candidate when there is no vocal line
     if not any(t.kind == "melody" for t in tracks):
@@ -427,57 +434,14 @@ def analyze_audio(audio: Audio, options: AnalysisOptions | None = None, progress
     # --- drums
     if opts.drums:
         prog.start("drums", "ドラムを採譜しています")
-        drum_src = stems.get("drums")
-        if drum_src is not None and "drums" in present:
-            dparams = DrumParams.for_approximate_stem() if sep.approximate else DrumParams()
-            hits = transcribe_drums(drum_src, SR, dparams)
-            if sep.approximate and not _approx_drums_present(hits, stem_db["drums"] - mix_db):
-                hits = []
-            if len(hits) >= 4:
-                t = SourceTrack("drums", "drums", drum_hits=hits, label=STEM_LABELS["drums"], stem="drums",
-                                engine="onset-classifier")
-                t.stats = SourceStats(note_count=len(hits), rms_db=stem_db["drums"],
-                                      notes_per_second=len(hits) / duration,
-                                      active_ratio=_drum_active_ratio(hits, duration))
-                tracks.append(t)
-                engines_used["drums"] = t.engine
+        t = analyze_drums(stems, present, sep.approximate, stem_db, mix_db, duration)
+        if t is not None:
+            tracks.append(t)
+            engines_used["drums"] = t.engine
 
     # --- tonal
     prog.start("tonal", "調とコードを解析しています")
-    # Chord chroma from the accompaniment *without* the bass (bass harmonics would add a
-    # spurious fifth, e.g. C/E -> Em); bass evidence comes from the bass stem instead.
-    acc_keys = [k for k in stems if k not in ("vocals", "drums", "harmonic", "bass") and k in present]
-    if sep.engine == "builtin-hpss":
-        acc = stems["harmonic"]
-    elif acc_keys:
-        acc = np.sum([stems[k] for k in acc_keys], axis=0)
-    elif "bass" in present:
-        acc = stems["bass"]
-    else:
-        acc = mix
-    feats_acc = AudioFeatures(acc, SR)
-    bass_track = next((t for t in tracks if t.kind == "bass"), None)
-    bass_feats = AudioFeatures(stems["bass"], SR) if "bass" in stems and "bass" in present else None
-    bass_notes = bass_track.notes if bass_track else None
-    # a melody derived from the accompaniment is contained in it: de-emphasise its non-chord tones
-    embedded_melody = next((t.notes for t in tracks if t.kind == "melody" and t.derived), None)
-    cparams = ChordParams(vocabulary=opts.chord_vocabulary)
-    key_override = Key.parse(opts.key) if opts.key else None
-    key_res = estimate_key(feats_acc, notes=[n for t in tracks if t.kind == "melody" for n in t.notes] or None)
-    key = key_override or key_res.key
-
-    def chords_for(k: Key) -> list[ChordSegment]:
-        return recognize_chords(feats_acc, grid, k, cparams, bass_notes=bass_notes, bass_feats=bass_feats,
-                                melody_notes=embedded_melody)
-
-    chords = chords_for(key)
-    if key_override is None:
-        key_res = estimate_key(feats_acc, chords=chords)
-        if key_res.key != key:
-            key = key_res.key
-            chords = chords_for(key)
-    else:
-        key_res = KeyResult(key_override, 1.0, [(key_override, 1.0)])
+    key, key_res, chords = analyze_tonal(mix, stems, present, sep.engine, tracks, grid, opts)
 
     # --- quantization
     prog.start("quantize", "音符を拍に合わせています")
@@ -502,6 +466,81 @@ def analyze_audio(audio: Audio, options: AnalysisOptions | None = None, progress
     if opts.keep_stems:
         result.stems = stems
     return result
+
+
+def analyze_drums(stems: dict[str, np.ndarray], present: set[str], approximate: bool, stem_db: dict[str, float],
+                  mix_db: float, duration: float) -> SourceTrack | None:
+    """The drum track transcribed from the drum stem (None when there is no audible drum part)."""
+    drum_src = stems.get("drums")
+    if drum_src is None or "drums" not in present:
+        return None
+    dparams = DrumParams.for_approximate_stem() if approximate else DrumParams()
+    hits = transcribe_drums(drum_src, SR, dparams)
+    if approximate and not _approx_drums_present(hits, stem_db["drums"] - mix_db):
+        hits = []
+    if len(hits) < 4:
+        return None
+    t = SourceTrack("drums", "drums", drum_hits=hits, label=STEM_LABELS["drums"], stem="drums",
+                    engine="onset-classifier")
+    t.stats = SourceStats(note_count=len(hits), rms_db=stem_db["drums"], notes_per_second=len(hits) / duration,
+                          active_ratio=_drum_active_ratio(hits, duration))
+    return t
+
+
+def analyze_tonal(mix: np.ndarray, stems: dict[str, np.ndarray], present: set[str], engine: str,
+                  tracks: list[SourceTrack], grid: BeatGrid, opts: AnalysisOptions) -> tuple[Key, KeyResult, list[ChordSegment]]:
+    """Key and chords from the separated stems, the transcribed tracks and the beat grid."""
+    feats_acc, bass_feats = tonal_features(mix, stems, present, engine)
+    return estimate_tonal(feats_acc, bass_feats, tracks, grid, opts)
+
+
+def tonal_features(mix: np.ndarray, stems: dict[str, np.ndarray], present: set[str],
+                   engine: str) -> tuple[AudioFeatures, AudioFeatures | None]:
+    """The accompaniment (chord chroma) and bass-stem features the key / chord stage listens to."""
+    # Chord chroma from the accompaniment *without* the bass (bass harmonics would add a
+    # spurious fifth, e.g. C/E -> Em); bass evidence comes from the bass stem instead.
+    acc_keys = [k for k in stems if k not in ("vocals", "drums", "harmonic", "bass") and k in present]
+    if engine == "builtin-hpss":
+        acc = stems["harmonic"]
+    elif acc_keys:
+        acc = np.sum([stems[k] for k in acc_keys], axis=0)
+    elif "bass" in present:
+        acc = stems["bass"]
+    else:
+        acc = mix
+    feats_acc = AudioFeatures(acc, SR)
+    bass_feats = AudioFeatures(stems["bass"], SR) if "bass" in stems and "bass" in present else None
+    return feats_acc, bass_feats
+
+
+def estimate_tonal(feats_acc: AudioFeatures, bass_feats: AudioFeatures | None, tracks: list[SourceTrack],
+                   grid: BeatGrid, opts: AnalysisOptions) -> tuple[Key, KeyResult, list[ChordSegment]]:
+    """Key and chords from accompaniment / bass features and the transcribed tracks."""
+    bass_track = next((t for t in tracks if t.kind == "bass"), None)
+    bass_notes = bass_track.notes if bass_track else None
+    # a melody derived from the accompaniment is contained in it: de-emphasise its non-chord tones
+    embedded_melody = next((t.notes for t in tracks if t.kind == "melody" and t.derived), None)
+    melody = [n for t in tracks if t.kind == "melody" for n in t.notes] or None
+    pitched = [n for t in tracks if t.kind != "drums" and not t.derived for n in t.notes]
+    cparams = ChordParams(vocabulary=opts.chord_vocabulary).for_texture(mean_polyphony(pitched))
+    key_override = Key.parse(opts.key) if opts.key else None
+    key_res = estimate_key(feats_acc, notes=melody)
+    key = key_override or key_res.key
+
+    def chords_for(k: Key) -> list[ChordSegment]:
+        return recognize_chords(feats_acc, grid, k, cparams, bass_notes=bass_notes, bass_feats=bass_feats,
+                                melody_notes=embedded_melody)
+
+    chords = chords_for(key)
+    if key_override is None:
+        # the second pass weighs the melody's notes too (GuitarSet: solo key 52.6 -> 57.3 %)
+        key_res = estimate_key(feats_acc, notes=melody, chords=chords)
+        if key_res.key != key:
+            key = key_res.key
+            chords = chords_for(key)
+    else:
+        key_res = KeyResult(key_override, 1.0, [(key_override, 1.0)])
+    return key, key_res, chords
 
 
 def _track(name: str, kind: str, notes: list[NoteEvent], label: str, stem: str | None, engine: str,

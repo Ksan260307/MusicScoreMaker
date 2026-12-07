@@ -78,6 +78,9 @@ def chord_key_evidence(chords: list[ChordSegment], key: Key) -> float:
     return 0.5 * dia / total + 0.3 * min(1.0, 2.5 * ton / total) + 0.2 * ends
 
 
+KEY_CHORD_WEIGHT = 2.5  # chord-sequence evidence (chord_key_evidence) against the profile correlations
+
+
 def estimate_key(feats: AudioFeatures | None = None, notes: list[NoteEvent] | None = None,
                  chords: list[ChordSegment] | None = None) -> KeyResult:
     """Estimate the global key from audio chroma, transcribed notes and/or chords."""
@@ -97,7 +100,7 @@ def estimate_key(feats: AudioFeatures | None = None, notes: list[NoteEvent] | No
         score /= weight
     if chords:
         ev = np.array([chord_key_evidence(chords, k) for k in ALL_KEYS])
-        score = score + 2.5 * (ev - ev.mean())
+        score = score + KEY_CHORD_WEIGHT * (ev - ev.mean())
     order = np.argsort(-score)
     best = ALL_KEYS[int(order[0])]
     second = float(score[order[1]]) if score.size > 1 else 0.0
@@ -141,6 +144,39 @@ class ChordParams:
     bass_fifth_weight: float = 0.75  # bass evidence of a triad's fifth relative to its root
     bass_third_weight: float = 0.6
     melody_attenuation: float = 0.5  # see recognize_chords(melody_notes=...)
+    # A single line (a solo, an arpeggio) spells its chord over a bar rather than within each beat:
+    # below this mean polyphony the chord changes mostly on downbeats (see for_texture)
+    sparse_polyphony: float = 1.4
+    sparse_p_change_halfbar: float = 0.1
+    sparse_p_change_other: float = 0.015
+    sparse_melody_attenuation: float = 0.0
+
+    def for_texture(self, polyphony: float) -> "ChordParams":
+        """These settings adapted to the texture: ``polyphony`` = mean number of sounding notes."""
+        if polyphony <= 0 or polyphony >= self.sparse_polyphony:
+            return self
+        from dataclasses import replace
+
+        return replace(self, p_change_halfbar=self.sparse_p_change_halfbar,
+                       p_change_other=self.sparse_p_change_other,
+                       melody_attenuation=self.sparse_melody_attenuation)
+
+
+def mean_polyphony(notes: list[NoteEvent]) -> float:
+    """Mean number of notes sounding while any note sounds (0 without notes)."""
+    if not notes:
+        return 0.0
+    edges = sorted([(n.start, 1) for n in notes] + [(n.end, -1) for n in notes])
+    busy = total = 0.0
+    depth = 0
+    last = edges[0][0]
+    for t, d in edges:
+        if depth > 0:
+            busy += t - last
+            total += depth * (t - last)
+        depth += d
+        last = t
+    return float(total / busy) if busy > 0 else 0.0
 
 
 def _beat_boundaries(grid: BeatGrid, duration: float) -> tuple[np.ndarray, np.ndarray]:

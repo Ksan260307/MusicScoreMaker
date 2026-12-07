@@ -25,6 +25,10 @@ const state = {
   upload: null,       // running XMLHttpRequest
   file: null,
   showAllChords: false,
+  scorePlayer: null,  // MIDI player of the current score
+  editor: null,       // score editor (MsmEditor) of the current score
+  editOpen: false,    // the editor panel is shown
+  filePlayer: null,   // MIDI player of a chosen .mid file (before analysis)
 };
 
 // ---------------------------------------------------------------------------- helpers
@@ -181,6 +185,7 @@ async function init() {
   setupParts();
   setupScore();
   setupArrange();
+  setupClaudeRefine();
   setupHistory();
   $("#btn-new").addEventListener("click", () => { location.hash = ""; route(); });
   $("#brand").addEventListener("click", (e) => { e.preventDefault(); location.hash = ""; route(); });
@@ -197,6 +202,8 @@ function route() {
 
 function hideJobCards() {
   for (const id of ["#sec-progress", "#sec-analysis", "#sec-arrinfo", "#sec-parts", "#sec-score", "#sec-arrange"]) show(id, false);
+  dropScorePlayer();
+  dropEditor();
 }
 
 function showHome() {
@@ -250,6 +257,17 @@ function chooseFile(file) {
   el.textContent = `${file.name}（${(file.size / 1024 / 1024).toFixed(1)} MB）`;
   show(el);
   $("#input-error").textContent = "";
+  showFilePlayer(file);
+}
+
+/** A chosen MIDI file can be listened to in the browser before it is analysed (it is not uploaded for this). */
+function showFilePlayer(file) {
+  const box = $("#file-player");
+  if (state.filePlayer) { state.filePlayer.destroy(); state.filePlayer = null; }
+  const midi = /\.(mid|midi|smf|kar)$/i.test(file.name);
+  show(box, midi && !!window.MsmMidi);
+  if (!midi || !window.MsmMidi) return;
+  state.filePlayer = window.MsmMidi.mount(box, { source: () => file.arrayBuffer(), label: "試聴" });
 }
 
 function activeTab() { return $(".tab.active").dataset.tab; }
@@ -285,12 +303,46 @@ function analysisOptions() {
     if (v !== "") out[key] = v;
   }
   out.drums = $("#opt-drums").checked;
+  out.claude_refine = $("#opt-claude-refine").checked;
   return out;
+}
+
+/** How Claude is reached, in a few words (the sign-in or the API key; no account details). */
+function claudeAccess(c) {
+  if (c.backend === "off") return { ok: false, text: "Claude は無効になっています（MSM_CLAUDE_BACKEND=off）" };
+  if (c.backend === "api") {
+    return c.sdk ? { ok: true, text: "API キー（ANTHROPIC_API_KEY）で Claude を使います" }
+      : { ok: false, text: "API で使うには anthropic パッケージが必要です（pip install anthropic）" };
+  }
+  const login = c.login;
+  if (!login && c.ready) return { ok: true, text: "Claude を使います" };  // a stand-in for Claude (tests)
+  if (!login || !login.found) {
+    return { ok: false, text: "Claude Code が見つかりません。インストールして「claude auth login」でサインインしてください" };
+  }
+  if (login.logged_in === false) return { ok: false, text: "Claude にログインしていません。「claude auth login」でサインインしてください" };
+  return { ok: true, text: "Claude へのログイン（Claude Code）で使います。利用分はお使いの Claude のプランに含まれます" };
+}
+
+/** Who pays for a Claude call, by backend. */
+function claudeCost(c) {
+  return c.backend === "api" ? "Claude API を呼び出すと、お使いの Anthropic アカウントに利用料金が発生します"
+    : "Claude へのログインで呼び出すため、お使いの Claude プランの利用枠を消費します";
+}
+
+function setupClaudeRefine() {
+  const c = state.info.claude || {};
+  const box = $("#opt-claude-refine");
+  const acc = claudeAccess(c);
+  box.checked = c.refine_default !== false && acc.ok;
+  $("#claude-refine-note").textContent = acc.ok
+    ? `（調・コード・音の明らかな誤りを Claude が見直します。${claudeCost(c)}）`
+    : `（${acc.text}）`;
 }
 
 async function startAnalysis() {
   const err = $("#input-error");
   err.textContent = "";
+  if (state.filePlayer) state.filePlayer.player.pause();
   if (activeTab() === "capture") { await startCapture(); return; }
   const options = analysisOptions();
   const form = new FormData();
@@ -940,7 +992,7 @@ function renderAnalysis(job) {
   const table = h("div", { class: "table-wrap" }, h("table", {},
     h("thead", {}, h("tr", {}, ["トラック", "種類", "音数", "音域", "平均同時発音数", "採譜エンジン"].map((x) => h("th", {}, x)))),
     h("tbody", {}, rows)));
-  fill(sec, head, sourceLine, stats, warnings, chords, h("h3", {}, "トラック"), table);
+  fill(sec, head, sourceLine, stats, isArr ? null : renderRefinement(job), warnings, chords, h("h3", {}, "トラック"), table);
   show(sec);
 }
 
@@ -1039,16 +1091,34 @@ function changeInstrument(p, id) {
   p.instrument = id;
   // a new instrument starts with its usual notation (a chord chart stays a chord chart where possible)
   if (!(p.notation === "chords" && inst.notations.includes("chords"))) p.notation = inst.default_notation;
-  if (p.notation !== "grand") p.lower_source = null;
+  if (!LOWER_NOTATIONS.has(p.notation)) p.lower_source = null;
   if (!inst.fretted) { p.tuning = null; p.capo = 0; }
   else if (p.tuning && !inst.tunings.some((t) => t.id === p.tuning)) p.tuning = null;
   fixSource(p);
 }
 
+const LOWER_NOTATIONS = new Set(["grand", "solo"]);  // notations that take a second (lower) track
+
 function changeNotation(p, notation) {
   p.notation = notation;
-  if (notation !== "grand") p.lower_source = null;
+  if (!LOWER_NOTATIONS.has(notation)) p.lower_source = null;
+  if (notation === "solo" && !p.lower_source) {
+    const bass = state.job.sources.find((s) => s.kind === "bass" && s.name !== p.source);
+    p.lower_source = bass ? bass.name : null;
+  }
   fixSource(p);
+}
+
+/** Solo guitar: the bass line comes from a bass track, or from the chord roots. */
+function lowerSelect(p) {
+  if (p.notation !== "solo") return null;
+  const opts = [{ value: "", label: "ベース: コードのルート音" }].concat(state.job.sources
+    .filter((s) => (s.kind === "bass" || s.kind === "harmony") && s.name !== p.source)
+    .map((s) => ({ value: s.name, label: `ベース: ${s.label}（${KIND_LABELS[s.kind] || s.kind}）` })));
+  const sel = selectEl(opts, p.lower_source || "", (v) => { p.lower_source = v || null; });
+  sel.classList.add("lower");
+  sel.title = "ソロギターのベースにするパート";
+  return sel;
 }
 
 function renderParts() {
@@ -1093,7 +1163,7 @@ function renderParts() {
     tr.append(
       h("td", {}, check),
       h("td", { class: "name" }, name, reason ? h("span", { class: "reason", title: reason }, reason) : null),
-      h("td", { class: "sel" }, source),
+      h("td", { class: "sel" }, source, lowerSelect(p)),
       h("td", { class: "sel" }, instSel),
       h("td", { class: "sel" }, notation),
       h("td", {}, difficulty),
@@ -1118,6 +1188,13 @@ async function buildScore(auto) {
     .map((p) => ({ ...p, name: p.name || "", capo: p.capo || 0, octave_shift: p.octave_shift || 0,
       transpose: p.transpose || 0, difficulty: p.difficulty || 3, as_written: !!p.as_written }));
   if (!parts.length) { err.textContent = "作成するパートにチェックを入れてください"; return; }
+  if (!auto && state.editor && state.editor.ops.length) {
+    const ok = await openDialog("楽譜を作り直しますか？",
+      h("p", {}, `いまの楽譜の手動の編集（${state.editor.ops.length} 件）は、新しく作る楽譜には引き継がれません。`
+        + "必要なら先に MusicXML などをダウンロードしてください。"),
+      [{ label: "キャンセル", value: false }, { label: "作り直す", value: true, primary: true }]);
+    if (!ok) return;
+  }
   const diff = $("#sc-difficulty").value;
   const body = {
     parts, title: $("#sc-title").value, composer: $("#sc-composer").value, arranger: $("#sc-arranger").value,
@@ -1146,6 +1223,10 @@ async function buildScore(auto) {
 function setupScore() {
   $("#zoom-in").addEventListener("click", () => setZoom(state.zoom + 0.1));
   $("#zoom-out").addEventListener("click", () => setZoom(state.zoom - 0.1));
+  $("#btn-edit").addEventListener("click", () => toggleEditor(!state.editOpen));
+  $("#btn-print").addEventListener("click", () => printScore());
+  window.addEventListener("afterprint", () => endPrint());
+  $("#osmd").addEventListener("click", onScoreClick);
 }
 
 function setZoom(z) {
@@ -1157,10 +1238,16 @@ function setZoom(z) {
   }
 }
 
-const NOTATION_SHORT = { staff: "五線譜", tab: "TAB", staff_tab: "五線譜＋TAB", grand: "大譜表", percussion: "ドラム譜", chords: "コード譜" };
+const NOTATION_SHORT = { staff: "五線譜", tab: "TAB", staff_tab: "五線譜＋TAB", grand: "大譜表", percussion: "ドラム譜",
+  chords: "コード譜", solo: "ソロギター" };
 
-function renderScore(score) {
+/** fromEdit: the score came back from the editor (keep the editor and the page position). */
+function renderScore(score, { fromEdit = false } = {}) {
   show("#sec-score");
+  if (!fromEdit) {
+    dropEditor();
+    if (state.editOpen) mountEditor(score);
+  }
   $("#score-title").textContent = score.title;
   $("#score-meta").textContent = `${score.key}・${score.time_signature}・♩ = ${score.tempo}・${score.measures} 小節`;
   const labels = { musicxml: "MusicXML", mxl: "MXL（圧縮）", mid: "MIDI", json: "JSON" };
@@ -1170,14 +1257,91 @@ function renderScore(score) {
     h("strong", {}, p.name),
     h("span", { class: "muted" }, `${NOTATION_SHORT[p.notation] || p.notation}・難易度 ${p.difficulty ?? "—"}`
       + (p.capo ? `・カポ ${p.capo}` : "")))));
-  const warnings = [...score.warnings, ...score.parts.flatMap((p) => p.warnings.map((w) => `${p.name}: ${w}`))];
+  const warnings = [...score.warnings];  // already includes every part's warnings ("part: message")
   const ul = $("#score-warnings");
   ul.replaceChildren(...warnings.map((w) => h("li", {}, w)));
   show(ul, warnings.length > 0);
-  renderPreview(score.musicxml);
+  showScorePlayer(score);
+  renderPreview(score.musicxml, fromEdit);
 }
 
-async function renderPreview(xml) {
+// ---------------------------------------------------------------------------- score editor
+function toggleEditor(on) {
+  state.editOpen = on && !!window.MsmEditor && !!state.score && !!state.score.editor;
+  $("#btn-edit").setAttribute("aria-expanded", String(state.editOpen));
+  show("#score-editor", state.editOpen);
+  if (state.editOpen && !state.editor) mountEditor(state.score);
+  if (state.editOpen) $("#score-editor").scrollIntoView({ behavior: "smooth", block: "nearest" });
+}
+
+function mountEditor(score) {
+  const box = $("#score-editor");
+  if (!window.MsmEditor || !score.editor) return;
+  const job = state.job;
+  const base = score.base || score.id;
+  state.editor = window.MsmEditor.mount(box, {
+    model: score.editor,
+    apply: (ops) => api(`/api/jobs/${job.id}/scores/${base}/edit`, { method: "POST", body: { ops } }),
+    onChange: (view) => {
+      if (!state.job || state.job.id !== job.id || !state.score || (state.score.base || state.score.id) !== base) return;
+      state.score = view;
+      renderScore(view, { fromEdit: true });
+    },
+  });
+  show(box, state.editOpen);
+}
+
+function dropEditor() {
+  if (state.editor) { state.editor.destroy(); state.editor = null; }
+}
+
+/** A click on a note of the rendered score selects it in the editor. */
+function onScoreClick(ev) {
+  if (!state.editOpen || !state.editor || !state.osmd || !window.opensheetmusicdisplay) return;
+  const found = osmdNoteAt(ev);
+  if (found && state.editor.focusNote(found.part, found.tick, found.pitch)) {
+    $("#score-editor").scrollIntoView({ behavior: "smooth", block: "nearest" });
+  }
+}
+
+function osmdNoteAt(ev) {
+  try {
+    const osmd = state.osmd;
+    const lib = window.opensheetmusicdisplay;
+    const svg = ev.target.closest && ev.target.closest("svg");
+    if (!svg || !osmd.GraphicSheet || !lib.PointF2D) return null;
+    const r = svg.getBoundingClientRect();
+    const unit = 10 * osmd.zoom;  // OSMD draws 10 px per unit at 100 %
+    const pt = new lib.PointF2D((ev.clientX - r.left) / unit, (ev.clientY - r.top) / unit);
+    const gn = osmd.GraphicSheet.GetNearestNote(pt, new lib.PointF2D(3, 3));
+    const note = gn && gn.sourceNote;
+    if (!note || note.isRest()) return null;
+    const staff = note.ParentStaff;
+    const part = osmd.Sheet.Instruments.indexOf(staff.ParentInstrument);
+    const ts = note.getAbsoluteTimestamp();
+    const tick = Math.round(ts.RealValue * 48);
+    const pitch = note.halfTone != null ? note.halfTone + 12 : null;
+    return { part, tick, pitch };
+  } catch (e) {
+    return null;
+  }
+}
+
+function dropScorePlayer() {
+  if (state.scorePlayer) { state.scorePlayer.destroy(); state.scorePlayer = null; }
+}
+
+/** Plays the score's MIDI in the page; the preview cursor follows the music. */
+function showScorePlayer(score) {
+  dropScorePlayer();
+  const box = $("#score-player");
+  const url = score.downloads && score.downloads.mid;
+  show(box, !!(url && window.MsmMidi));
+  if (!url || !window.MsmMidi) return;
+  state.scorePlayer = window.MsmMidi.mount(box, { source: url, label: "再生", getOsmd: () => state.osmd });
+}
+
+async function renderPreview(xml, keepPosition = false) {
   const box = $("#osmd");
   const status = $("#preview-status");
   if (!state.info.preview) {
@@ -1200,16 +1364,115 @@ async function renderPreview(xml) {
         autoResize: true, backend: "svg", drawTitle: true, drawComposer: true, drawCredits: true, drawPartNames: true,
       });
     }
+    const y = window.scrollY;
+    if (keepPosition) box.style.minHeight = `${box.offsetHeight}px`;  // no jump while it is redrawn
     await state.osmd.load(xml);
     state.osmd.zoom = state.zoom;
     state.osmd.render();
-    status.textContent = "プレビュー（OpenSheetMusicDisplay）。印刷や編集はダウンロードしたファイルで行えます。";
+    if (keepPosition) { box.style.minHeight = ""; window.scrollTo(window.scrollX, y); }
+    status.textContent = "プレビュー（OpenSheetMusicDisplay）。「印刷」で用紙に合わせて印刷・PDF 保存ができます。";
   } catch (e) {
     state.osmd = null;
     box.replaceChildren(h("div", { class: "fallback" }, `プレビューを表示できませんでした（${e.message || e}）。`
       + "MusicXML をダウンロードして MuseScore などで開いてください。"));
     status.textContent = "";
   }
+}
+
+// ---------------------------------------------------------------------------- printing
+// Paper sizes OpenSheetMusicDisplay can lay pages out for (its pageFormat ids), in millimetres.
+const PAPERS = [
+  { value: "A4_P", label: "A4 縦", mm: [210, 297], css: "A4 portrait" },
+  { value: "A4_L", label: "A4 横", mm: [297, 210], css: "A4 landscape" },
+  { value: "A3_P", label: "A3 縦", mm: [297, 420], css: "A3 portrait" },
+  { value: "Letter_P", label: "レター 縦", mm: [215.9, 279.4], css: "letter portrait" },
+];
+const PRINT_MARGIN_MM = 10;
+const PRINT_SCALES = [0.7, 0.8, 0.9, 1.0, 1.1, 1.2];
+
+/** The width (CSS px) of a page that fits the printable area of ``paper`` (both dimensions). */
+function printPageWidth(paper) {
+  const [w, hgt] = paper.mm;
+  const pw = w - 2 * PRINT_MARGIN_MM;
+  const ph = hgt - 2 * PRINT_MARGIN_MM;
+  return Math.floor(Math.min(pw, ph * w / hgt) * 96 / 25.4);
+}
+
+/** Asks for the paper, the size of the music and the parts, lays the score out on pages and prints it. */
+async function printScore() {
+  const score = state.score;
+  if (!score) return;
+  if (!state.info.preview || !window.opensheetmusicdisplay) {
+    await openDialog("楽譜を印刷", h("p", {}, "印刷には楽譜プレビュー（OpenSheetMusicDisplay）が必要です。",
+      "MusicXML をダウンロードして MuseScore などで開き、そこから印刷してください。"), [{ label: "閉じる", value: true }]);
+    return;
+  }
+  const pref = state.print || { paper: "A4_P", scale: 1.0 };
+  const paperSel = selectEl(PAPERS, pref.paper, null, { id: "print-paper" });
+  const scaleSel = selectEl(PRINT_SCALES.map((z) => ({ value: z, label: `${Math.round(z * 100)}%` })), pref.scale,
+    null, { id: "print-scale" });
+  const checks = score.parts.map((p, i) => h("label", { class: "check" },
+    h("input", { type: "checkbox", checked: true, "data-part": i }), p.name));
+  const content = [
+    h("div", { class: "grid" },
+      h("label", { class: "field" }, h("span", {}, "用紙"), paperSel),
+      h("label", { class: "field" }, h("span", {}, "音符の大きさ"), scaleSel)),
+    score.parts.length > 1 ? h("div", { class: "field" }, h("span", {}, "印刷するパート"), ...checks) : null,
+    h("p", { class: "hint" }, "ブラウザの印刷画面で「PDF に保存」を選ぶと PDF にできます。"),
+  ];
+  const ok = await openDialog("楽譜を印刷", content,
+    [{ label: "キャンセル", value: false }, { label: "印刷", value: true, primary: true }]);
+  if (!ok) return;
+  const visible = checks.map((c) => c.querySelector("input").checked);
+  if (score.parts.length > 1 && !visible.some(Boolean)) {
+    await openDialog("楽譜を印刷", h("p", {}, "印刷するパートを 1 つ以上選んでください。"), [{ label: "閉じる", value: true }]);
+    return;
+  }
+  state.print = { paper: paperSel.value, scale: Number(scaleSel.value) };
+  const btn = $("#btn-print");
+  btn.disabled = true;
+  try {
+    await layoutPrint(score.musicxml, PAPERS.find((p) => p.value === state.print.paper) || PAPERS[0],
+      state.print.scale, visible);
+    window.print();
+  } catch (e) {
+    endPrint();
+    await openDialog("楽譜を印刷", h("p", {}, `印刷用の楽譜を作れませんでした（${e.message || e}）。`),
+      [{ label: "閉じる", value: true }]);
+  } finally {
+    btn.disabled = false;
+  }
+}
+
+/** Renders the score into #print-area as pages of ``paper`` (hidden on screen; the only thing printed). */
+async function layoutPrint(xml, paper, scale, visible) {
+  const area = $("#print-area");
+  const box = h("div", { class: "print-pages" });
+  box.style.width = `${printPageWidth(paper)}px`;
+  area.replaceChildren(box);
+  let style = $("#print-page-style");
+  if (!style) {
+    style = h("style", { id: "print-page-style" });
+    document.head.append(style);
+  }
+  style.textContent = `@page { size: ${paper.css}; margin: ${PRINT_MARGIN_MM}mm; }`;
+  const osmd = new window.opensheetmusicdisplay.OpenSheetMusicDisplay(box, {
+    autoResize: false, backend: "svg", drawTitle: true, drawComposer: true, drawCredits: true, drawPartNames: true,
+    pageFormat: paper.value, pageBackgroundColor: "#FFFFFF",
+  });
+  await osmd.load(xml);
+  const instruments = osmd.Sheet.Instruments;
+  instruments.forEach((ins, i) => { ins.Visible = visible[i] !== false; });
+  osmd.zoom = scale;
+  osmd.render();
+  document.body.classList.add("printing-score");
+  return osmd;
+}
+
+function endPrint() {
+  if (!document.body.classList.contains("printing-score")) return;
+  document.body.classList.remove("printing-score");
+  $("#print-area").replaceChildren();
 }
 
 // ---------------------------------------------------------------------------- Claude arrangement
@@ -1234,17 +1497,51 @@ function setupArrange() {
   $("#btn-arrange").addEventListener("click", startArrangement);
 
   const status = $("#claude-status");
-  if (!c.sdk) {
-    status.replaceChildren("Claude と連携するには anthropic パッケージが必要です: ", h("code", {}, "pip install anthropic"),
-      "（インストール後にサーバーを再起動してください）");
-    show(status);
-    $("#btn-arrange").disabled = true;
-  } else if (!c.api_key_env) {
-    status.replaceChildren("環境変数 ", h("code", {}, "ANTHROPIC_API_KEY"), " が見つかりません。",
-      h("code", {}, "ant auth login"), " で認証済みならそのまま使えます。まだの場合は、サーバーを起動するターミナルで設定してください"
-      + "（API キーをこの画面に入力する必要はありません）。");
-    show(status);
+  const acc = claudeAccess(c);
+  status.textContent = acc.text;
+  status.classList.toggle("ok", acc.ok);
+  show(status);
+  $("#btn-arrange").disabled = !acc.ok;
+  $("#claude-cost").textContent = claudeCost(c);
+}
+
+/** Claude's touch-up of the analysis: what it changed, and a switch back to the original analysis. */
+function renderRefinement(job) {
+  const r = job.refinement;
+  if (!r) return null;
+  if (r.state === "skipped" || r.state === "failed") {
+    return h("div", { class: "refine-box muted-box" }, h("strong", {}, "Claude の手直し: "),
+      r.state === "failed" ? `行えませんでした（${r.error}）` : `行いませんでした（${r.error}）`);
   }
+  const changes = r.changes || [];
+  const applied = changes.filter((c) => c.applied);
+  const using = r.state === "applied";
+  const toggle = h("button", { type: "button", class: "ghost", onclick: async (e) => {
+    e.target.disabled = true;
+    try {
+      const view = await api(`/api/jobs/${job.id}/refinement`, { method: "POST", body: { use: using ? "original" : "refined" } });
+      state.builtFor = null;  // the score is rebuilt from the analysis now in use
+      renderDone(view);
+      toast(using ? "手直し前の解析に戻しました" : "Claude の手直しを適用しました");
+    } catch (err) {
+      toast(err.message);
+      e.target.disabled = false;
+    }
+  } }, using ? "手直し前の解析に戻す" : "手直しを適用する");
+  const kinds = { key: "調", chord: "コード", note: "音" };
+  const list = changes.length ? h("ul", { class: "refine-list" }, changes.map((c) => h("li", { class: c.applied ? "" : "skipped" },
+    h("span", { class: "badge gray" }, kinds[c.kind] || c.kind), " ", c.where, c.track ? `・${c.track}` : "", "： ",
+    c.before ? `${c.before} → ` : "", h("strong", {}, c.after),
+    c.reason ? h("span", { class: "muted" }, `（${c.reason}）`) : null,
+    c.applied ? null : h("span", { class: "muted" }, ` — 未適用: ${c.note || ""}`)))) : h("p", { class: "hint" }, "直すところはありませんでした。");
+  return h("div", { class: "refine-box" },
+    h("div", { class: "refine-head" },
+      h("div", {}, h("strong", {}, "Claude の手直し"),
+        h("span", { class: "muted" }, `：${applied.length} 件を適用${using ? "" : "（現在は手直し前の解析を表示中）"}`
+          + (r.model ? `・${r.model}` : ""))),
+      changes.length ? toggle : null),
+    r.summary ? h("p", { class: "summary-text" }, r.summary) : null,
+    list);
 }
 
 function arrangeBody() {
@@ -1289,9 +1586,8 @@ async function startArrangement() {
   err.textContent = "";
   const body = arrangeBody();
   const c = state.info.claude;
-  const ok = await openDialog("Claude API を呼び出します", [
-    h("p", {}, `モデル ${c.model}（考える深さ: ${body.effort}）に編曲を依頼します。`
-      + "お使いの Anthropic アカウントに利用料金が発生します。"),
+  const ok = await openDialog(c.backend === "api" ? "Claude API を呼び出します" : "Claude を呼び出します", [
+    h("p", {}, `モデル ${c.model}（考える深さ: ${body.effort}）に編曲を依頼します。${claudeCost(c)}。`),
     h("p", { class: "hint" }, body.max_repairs
       ? `出力に誤りがあった場合は、修正のため最大 ${body.max_repairs} 回まで追加で呼び出します。`
       : "自動修正は行いません。"),

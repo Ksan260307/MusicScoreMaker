@@ -33,7 +33,8 @@ def _build_parser() -> argparse.ArgumentParser:
     s.add_argument("--parts", default="recommended",
                    help="recommended（おすすめ）/ all（提案すべて）/ 提案 ID のカンマ区切り（例: p1,p4）")
     s.add_argument("--part", action="append", default=[], metavar="SPEC",
-                   help="パートを追加（例: source=vocals,instrument=guitar,notation=tab,difficulty=2,capo=2）")
+                   help="パートを追加（例: source=vocals,instrument=guitar,notation=tab,difficulty=2,capo=2。"
+                        "ソロギター: source=vocals,instrument=guitar,notation=solo,lower=bass）")
     s.add_argument("--list-parts", action="store_true", help="パートの提案を表示して終了")
     s.add_argument("--difficulty", type=int, choices=[1, 2, 3, 4, 5], help="全パートの難易度（1=易〜5=原曲どおり）")
     s.add_argument("--transpose", type=int, default=0, help="移調（半音）")
@@ -43,10 +44,13 @@ def _build_parser() -> argparse.ArgumentParser:
     s.add_argument("--no-diagrams", action="store_true", help="コードダイアグラムを付けない")
     s.add_argument("--auto-capo", action="store_true", help="やさしいコード譜でカポ位置を自動で選ぶ")
     s.add_argument("--midi", help="MIDI ファイルも保存する")
+    s.add_argument("--edits", metavar="JSON",
+                   help="手動の編集を適用する（Web UI の楽譜 JSON、または編集操作のリスト JSON）。"
+                        "同じパート設定・難易度で作った楽譜に対して使います")
     s.add_argument("--save-analysis", help="（音声から作成するとき）解析結果 JSON も保存する")
     _add_analysis_args(s)
 
-    r = sub.add_parser("arrange", help="Claude に編曲してもらい楽譜を作成（要 ANTHROPIC_API_KEY）",
+    r = sub.add_parser("arrange", help="Claude に編曲してもらい楽譜を作成（Claude へのログイン、または API キー）",
                        description="解析結果をもとに Claude（Anthropic の LLM）が編曲し、その楽譜を作成します。"
                                    "Claude には解析結果の要約（調・テンポ・コード・各パートの音符）と依頼内容だけを送ります。"
                                    "保存した編曲 JSON（*.arrangement.json）を指定すると API を呼ばずに楽譜だけを作り直します。")
@@ -73,7 +77,7 @@ def _build_parser() -> argparse.ArgumentParser:
     r.add_argument("--effort", default="high", choices=["low", "medium", "high", "xhigh", "max"],
                    help="Claude の思考の深さ（既定: high）")
     r.add_argument("--max-repairs", type=int, default=1, help="問題があったときに Claude に直してもらう回数（既定 1）")
-    r.add_argument("--max-tokens", type=int, default=64000, help="Claude の出力トークン上限（既定 64000）")
+    r.add_argument("--max-tokens", type=int, default=64000, help="Claude の出力トークン上限（既定 64000、API のみ）")
     _add_analysis_args(r)
 
     w = sub.add_parser("serve", help="Web UI を起動（ブラウザで操作）",
@@ -108,6 +112,10 @@ def _add_analysis_args(a: argparse.ArgumentParser) -> None:
     a.add_argument("--chords", default="standard", choices=["basic", "standard", "extended"],
                    help="コードの語彙")
     a.add_argument("--no-drums", action="store_true", help="ドラム採譜を行わない")
+    a.add_argument("--no-claude", action="store_true",
+                   help="解析後の Claude による手直しをしない（既定では Claude のログインがあれば手直しする）")
+    a.add_argument("--claude-backend", choices=["login", "api"], default=None,
+                   help="Claude の使い方: login = Claude にログイン（Claude Code、既定）/ api = API キー")
     a.add_argument("-q", "--quiet", action="store_true", help="進捗を表示しない")
 
 
@@ -167,7 +175,40 @@ def _run_analysis(args):
         return 2
     if not args.quiet:
         print(file=sys.stderr)
+    if not getattr(args, "no_claude", True) and any(t.kind != "drums" for t in res.tracks):
+        res = _claude_refine(res, args)
     return res
+
+
+def _claude_refine(res, args):
+    """Claude's touch-up of the analysis (skipped, with a note, when Claude is not available)."""
+    from .arrange import ArrangeError, RefineOptions, claude_backend, login_status, refine_analysis
+
+    backend = args.claude_backend or claude_backend()
+    if backend == "off":
+        return res
+    if backend == "login":
+        st = login_status()
+        if not st["found"] or st["logged_in"] is False:
+            from .arrange.login import NO_CLI, NOT_SIGNED_IN
+
+            print(f"Claude の手直しは行いません: {NO_CLI if not st['found'] else NOT_SIGNED_IN}", file=sys.stderr)
+            return res
+    say = None if args.quiet else (lambda m: print(f"\r{m}\033[K", end="", file=sys.stderr, flush=True))
+    try:
+        out = refine_analysis(res, RefineOptions(backend=backend), progress=say)
+    except ArrangeError as e:
+        print(f"\nClaude の手直しは行いませんでした: {e}", file=sys.stderr)
+        return res
+    if not args.quiet:
+        print(file=sys.stderr)
+        print(f"Claude の手直し: {out.applied} 件を適用 — {out.summary}", file=sys.stderr)
+        for c in out.changes:
+            mark = "✓" if c["applied"] else "×"
+            what = f"{c.get('track', '')} " if c["kind"] == "note" else ""
+            print(f"  {mark} {c['where']} {what}{c['before']} → {c['after']}  {c['reason']}"
+                  + (f"（{c['note']}）" if c.get("note") else ""), file=sys.stderr)
+    return out.result
 
 
 def _stem(source: str) -> str:
@@ -195,7 +236,7 @@ def cmd_analyze(args) -> int:
 
 
 PART_KEYS = {"source", "instrument", "notation", "name", "tuning", "capo", "octave", "octave_shift", "transpose",
-             "difficulty", "id"}
+             "difficulty", "id", "lower", "lower_source"}
 
 
 def parse_part_spec(spec: str, index: int):
@@ -226,7 +267,8 @@ def parse_part_spec(spec: str, index: int):
                           name=fields.get("name", ""), tuning=fields.get("tuning"),
                           capo=int(fields.get("capo", 0)),
                           octave_shift=int(fields.get("octave_shift", fields.get("octave", 0))),
-                          transpose=int(fields.get("transpose", 0)), difficulty=int(fields.get("difficulty", 3)))
+                          transpose=int(fields.get("transpose", 0)), difficulty=int(fields.get("difficulty", 3)),
+                          lower_source=fields.get("lower_source", fields.get("lower")) or None)
     except ValueError as e:
         raise ValueError(f"パート指定の数値が不正です: {e}") from None
 
@@ -259,7 +301,9 @@ def _list_parts(res) -> str:
     for s in res.part_suggestions():
         d = s.to_dict()
         lines.append(f"  {'*' if s.recommended else ' '} {s.part.id:4s} {s.part.name}: {d['instrument_name']} / "
-                     f"{d['notation_label']}  [source={s.part.source}, 音域内 {s.in_range_ratio:.0%}]  {s.reason}")
+                     f"{d['notation_label']}  [source={s.part.source}"
+                     + (f", lower={s.part.lower_source}" if s.part.lower_source else "")
+                     + f", 音域内 {s.in_range_ratio:.0%}]  {s.reason}")
     lines.append("トラック: " + ", ".join(f"{t.name}({t.kind})" for t in res.tracks)
                  + (" , chords" if res.chord_chart else ""))
     return "\n".join(lines)
@@ -312,6 +356,22 @@ def _print_score(score) -> None:
         print(f"注意: {w}")
 
 
+def _apply_edit_file(score, path: str):
+    """``path``: a score JSON saved from the web UI (its ``edits``) or a JSON list of edit operations."""
+    import json
+
+    from .score.edit import apply_edits
+
+    try:
+        data = json.loads(Path(path).read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as e:
+        raise ValueError(f"編集ファイルを読み込めません: {path}（{e}）") from None
+    ops = data.get("edits", []) if isinstance(data, dict) else data
+    edited = apply_edits(score, ops)
+    print(f"手動の編集 {len(ops)} 件を適用しました")
+    return edited
+
+
 def cmd_score(args) -> int:
     from .score import ScoreError, ScoreOptions, build_score
 
@@ -328,6 +388,8 @@ def cmd_score(args) -> int:
                             difficulty=args.difficulty, chord_symbols=args.chord_symbols,
                             chord_diagrams=not args.no_diagrams, auto_capo=args.auto_capo)
         score = build_score(res, parts, opts)
+        if args.edits:
+            score = _apply_edit_file(score, args.edits)
     except (ScoreError, ValueError) as e:
         print(f"エラー: {e}", file=sys.stderr)
         return 2
@@ -403,6 +465,8 @@ def cmd_arrange(args) -> int:
             return 0
         options = ArrangeOptions(model=args.model or DEFAULT_MODEL, effort=args.effort,
                                  max_tokens=args.max_tokens, max_repairs=args.max_repairs)
+        if args.claude_backend:
+            options.backend = args.claude_backend
         if not args.quiet:
             print(f"Claude（{options.model}）に解析結果の要約と依頼内容を送って編曲を依頼します…", file=sys.stderr)
         try:

@@ -58,7 +58,7 @@ def _instrument_table() -> str:
             rng = f"{note_name(lo)}〜{note_name(hi)}"
             if inst.tunings:
                 rng += f"（{inst.tunings[0].label()}）"
-        rows.append(f"| {inst.id} | {inst.name} | {rng} | {', '.join(inst.notations)} | {inst.max_polyphony} |")
+        rows.append(f"| {inst.id} | {inst.name} | {rng} | {', '.join(inst.arrangement_notations)} | {inst.max_polyphony} |")
     return "\n".join(rows)
 
 

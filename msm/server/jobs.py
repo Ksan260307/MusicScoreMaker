@@ -46,7 +46,10 @@ class Job:
     usage: dict = field(default_factory=dict)
     warnings: list[str] = field(default_factory=list)
     scores: dict[str, Any] = field(default_factory=dict)  # score id -> Score (newest last)
+    edited: dict[str, str] = field(default_factory=dict)  # built score id -> id of its latest edited version
     cancel_requested: bool = False
+    unrefined: Any = None  # the analysis before Claude's touch-up (result is the touched-up one while it is used)
+    refine: dict = field(default_factory=dict)  # touch-up state: {"state": applied|original|failed|skipped, ...}
 
     @property
     def active(self) -> bool:
@@ -211,15 +214,23 @@ class JobManager:
         job.status, job.progress, job.message, job.finished = "done", 1.0, message, time.time()
         return job
 
-    def store_score(self, job: Job, score) -> str:
-        sid = uuid.uuid4().hex[:10]
+    def store_score(self, job: Job, score, base: str | None = None) -> str:
+        """Keep a built score (or, with ``base``, the latest edited version of the built score ``base``)."""
+        sid = f"{base}-{uuid.uuid4().hex[:6]}" if base else uuid.uuid4().hex[:10]
         dropped = []
         with self._lock:  # requests run on several threads
+            if base:  # one edited version per built score: the previous one is replaced
+                prev = job.edited.get(base)
+                if prev is not None and job.scores.pop(prev, None) is not None:
+                    dropped.append(prev)
+                job.edited[base] = sid
             job.scores[sid] = score
             while len(job.scores) > self.max_scores:
                 old = next(iter(job.scores))
                 del job.scores[old]
                 dropped.append(old)
+            for b in [b for b, e in job.edited.items() if b not in job.scores or e not in job.scores]:
+                del job.edited[b]
         for old in dropped:
             for f in job.dir.glob(f"score-{old}.*"):
                 f.unlink(missing_ok=True)

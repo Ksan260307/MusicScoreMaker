@@ -11,8 +11,10 @@
   GET    /api/jobs/{id}/analysis.json        analysis result (msm-analysis/1)
   GET    /api/jobs/{id}/arrangement.json     arrangement (msm-arrangement/1)
   POST   /api/jobs/{id}/scores               build a score from part settings -> MusicXML for the preview
+  POST   /api/jobs/{id}/scores/{sid}/edit    apply manual edits (the full edit list) to built score sid
   GET    /api/jobs/{id}/scores/{sid}/{fmt}   download: musicxml | mxl | mid | json
-  POST   /api/jobs/{id}/arrange              new Claude arrangement job (billed to the user's API account)
+  POST   /api/jobs/{id}/refinement           use the analysis with / without Claude's touch-up
+  POST   /api/jobs/{id}/arrange              new Claude arrangement job (the user's Claude sign-in or API account)
   POST   /api/jobs/{id}/arrange/prompt       what would be sent to Claude (no API call)
 
 The server is meant for the local machine: it binds to 127.0.0.1, rejects foreign Host headers
@@ -31,7 +33,7 @@ import tempfile
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any, Callable, Literal
 
 from fastapi import FastAPI, File, Form, HTTPException, Request, UploadFile
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, Response
@@ -74,7 +76,8 @@ class ServerSettings:
     youtube: bool = True  # play YouTube videos in the page for playback capture (loads YouTube's player)
     inline_jobs: bool = False  # run jobs in the request (tests)
     analyze_fn: Callable | None = None  # defaults to msm.analysis.pipeline.analyze
-    generator_factory: Callable | None = None  # ArrangeOptions -> generator (tests); default: Claude API
+    generator_factory: Callable | None = None  # ArrangeOptions / RefineOptions -> generator (tests)
+    claude_refine: bool = True  # touch up every analysis with Claude unless the request says otherwise
 
 
 # ----------------------------------------------------------------------------- request bodies
@@ -94,6 +97,10 @@ class PartBody(BaseModel):
     lower_source: str | None = None
 
 
+class RefinementBody(BaseModel):
+    use: Literal["refined", "original"]
+
+
 class ScoreBody(BaseModel):
     parts: list[PartBody]
     title: str = Field("", max_length=200)
@@ -104,6 +111,10 @@ class ScoreBody(BaseModel):
     chord_symbols: str = "auto"
     chord_diagrams: bool = True
     auto_capo: bool = False
+
+
+class EditBody(BaseModel):
+    ops: list[dict[str, Any]] = Field(default_factory=list, max_length=5000)
 
 
 class ArrangeBody(BaseModel):
@@ -237,6 +248,41 @@ def analysis_view(res) -> dict:
             "separation": (res.separation or {}).get("engine"), "warnings": list(res.warnings)}
 
 
+def claude_info(settings: "ServerSettings") -> dict:
+    """How Claude is reached (no account details): the backend, the sign-in state, the API key's presence."""
+    from ..arrange.claude import DEFAULT_MODEL, EFFORTS
+    from ..arrange.login import claude_backend, login_status
+
+    backend = claude_backend()
+    login = login_status() if backend == "login" and settings.generator_factory is None else None
+    if settings.generator_factory is not None:  # tests: a fake generator stands in for Claude
+        ready = True
+    elif backend == "login":
+        ready = bool(login and login["found"] and login["logged_in"] is not False)
+    elif backend == "api":
+        ready = importlib.util.find_spec("anthropic") is not None
+    else:
+        ready = False
+    return {"backend": backend, "ready": ready, "login": login,
+            "sdk": importlib.util.find_spec("anthropic") is not None,
+            "api_key_env": "ANTHROPIC_API_KEY" in os.environ, "model": DEFAULT_MODEL, "efforts": list(EFFORTS),
+            "refine_default": settings.claude_refine}
+
+
+def refinement_view(job: Job) -> dict | None:
+    """Claude's touch-up for the UI: what it changed and which version of the analysis is in use."""
+    st = job.refine.get("state")
+    if not st:
+        return None
+    out: dict[str, Any] = {"state": st, "error": job.refine.get("error")}
+    refined = job.result if st == "applied" else job.refine.get("refined")
+    if refined is not None and refined.refinement:
+        r = refined.refinement
+        out.update({"summary": r.get("summary", ""), "changes": r.get("changes", []), "model": r.get("model"),
+                    "backend": r.get("backend")})
+    return out
+
+
 def parts_view(job: Job) -> list[dict]:
     from ..instruments import NOTATION_LABELS, get_instrument
 
@@ -260,6 +306,9 @@ def job_view(job: Job) -> dict:
         d["sources"] = [{"name": t.name, "kind": t.kind, "label": t.label or t.name} for t in job.result.tracks]
         if d["analysis"]["has_chords"]:  # a chord chart part reads the chord progression itself
             d["sources"].append({"name": "chords", "kind": "chords", "label": "コード進行"})
+    refinement = refinement_view(job)
+    if refinement is not None:
+        d["refinement"] = refinement
     if job.arrangement is not None:
         a = job.arrangement
         request = a.meta.get("request")  # may come from a hand-edited file: pass on only sane types
@@ -325,7 +374,7 @@ def create_app(settings: ServerSettings | None = None) -> FastAPI:
     @app.get("/", response_class=HTMLResponse)
     def index() -> HTMLResponse:
         html = (STATIC / "index.html").read_text(encoding="utf-8")
-        for asset in ("app.js", "style.css"):  # content-versioned URLs: an update is never served stale
+        for asset in ("player.js", "editor.js", "app.js", "style.css"):  # content-versioned: never served stale
             digest = hashlib.sha256((STATIC / asset).read_bytes()).hexdigest()[:12]
             html = html.replace(f'"/static/{asset}"', f'"/static/{asset}?v={digest}"')
         script, cdn = "", ""
@@ -348,7 +397,6 @@ def create_app(settings: ServerSettings | None = None) -> FastAPI:
     @app.get("/api/info")
     def info() -> dict:
         from ..analysis.separation import METHODS as SEPARATION_METHODS
-        from ..arrange.claude import DEFAULT_MODEL, EFFORTS
         from ..arrange.prompt import DIFFICULTY_GUIDE
         from ..instruments import NOTATION_LABELS
 
@@ -360,9 +408,7 @@ def create_app(settings: ServerSettings | None = None) -> FastAPI:
                 "capture": {"max_seconds": CAPTURE_MAX_SECONDS, "youtube": settings.youtube,
                             "youtube_api": YOUTUBE_API_URL if settings.youtube else None,
                             "youtube_embed": YOUTUBE_EMBED_ORIGIN if settings.youtube else None},
-                "claude": {"sdk": importlib.util.find_spec("anthropic") is not None,
-                           "api_key_env": "ANTHROPIC_API_KEY" in os.environ, "model": DEFAULT_MODEL,
-                           "efforts": list(EFFORTS)}}
+                "claude": claude_info(settings)}
 
     # ------------------------------------------------------------------ jobs
     @app.get("/api/jobs")
@@ -390,6 +436,8 @@ def create_app(settings: ServerSettings | None = None) -> FastAPI:
                 raise ValueError
         except ValueError:
             _error(400, "解析オプションの形式が不正です")
+        refine = raw.pop("claude_refine", None)
+        refine = settings.claude_refine if refine is None else refine in (True, "true", "1", 1, "on")
         unknown = set(raw) - ANALYSIS_OPTION_KEYS
         if unknown:
             _error(400, f"未対応の解析オプションです: {', '.join(sorted(unknown))}")
@@ -400,7 +448,7 @@ def create_app(settings: ServerSettings | None = None) -> FastAPI:
             _error(400, str(e))
 
         if origin == "capture":
-            return await _start_capture(file, opts, title, youtube_id)
+            return await _start_capture(file, opts, title, youtube_id, refine)
         if has_file:
             name = safe_filename(file.filename)
             suffix = Path(name).suffix.lower()
@@ -423,10 +471,11 @@ def create_app(settings: ServerSettings | None = None) -> FastAPI:
             except FetchError as e:
                 _error(400, str(e))
             job = jobs.new_job("analysis", source)
-        _start_analysis(job, source, opts)
+        _start_analysis(job, source, opts, refine=refine)
         return job.summary()
 
-    async def _start_capture(file: UploadFile, opts, title: str | None, youtube_id: str | None) -> dict:
+    async def _start_capture(file: UploadFile, opts, title: str | None, youtube_id: str | None,
+                             refine: bool = False) -> dict:
         """Audio the browser recorded while a tab played (YouTube in this page, or another tab).
 
         The recording is only kept while it is analysed: it is deleted afterwards and is never served.
@@ -451,7 +500,7 @@ def create_app(settings: ServerSettings | None = None) -> FastAPI:
         except HTTPException:
             jobs.delete(job.id)
             raise
-        _start_analysis(job, str(path), opts, source_info=info, discard_input=True)
+        _start_analysis(job, str(path), opts, source_info=info, discard_input=True, refine=refine)
         return job.summary()
 
     async def _save_upload(file: UploadFile, path: Path, limit_mb: int) -> None:
@@ -512,8 +561,35 @@ def create_app(settings: ServerSettings | None = None) -> FastAPI:
             return jobs.finish(job, "編曲データを読み込みました").summary()
         _error(400, "Music Score Maker の解析結果（msm-analysis/1）または編曲（msm-arrangement/1）の JSON ではありません")
 
+    def _refine(j: Job, res) -> None:
+        """Claude's touch-up of a finished analysis; a failure keeps the analysis as it is."""
+        from ..arrange import ArrangeError, RefineOptions, claude_backend, login_status, refine_analysis
+
+        if claude_backend() == "off":
+            j.refine = {"state": "skipped", "error": "Claude は無効になっています（MSM_CLAUDE_BACKEND=off）"}
+            return
+        opts = RefineOptions()
+        if settings.generator_factory is None:
+            if opts.backend == "login":
+                st = login_status()
+                if not st["found"] or st["logged_in"] is False:
+                    from ..arrange.login import NO_CLI, NOT_SIGNED_IN
+
+                    j.refine = {"state": "skipped", "error": NO_CLI if not st["found"] else NOT_SIGNED_IN}
+                    return
+        report = jobs.progress_fn(j)
+        report("Claude で解析結果を手直ししています…", 0.96)
+        try:
+            gen = settings.generator_factory(opts) if settings.generator_factory else None
+            out = refine_analysis(res, opts, generator=gen, progress=lambda m: report(m))
+        except ArrangeError as e:
+            j.refine = {"state": "failed", "error": str(e)}
+            return
+        j.unrefined, j.result = res, out.result
+        j.refine = {"state": "applied"}
+
     def _start_analysis(job: Job, source: str, opts, source_info: dict | None = None,
-                        discard_input: bool = False) -> None:
+                        discard_input: bool = False, refine: bool = False) -> None:
         from ..analysis.pipeline import AnalysisError, analyze
         from ..arrange.context import song_title
         from ..audio.fetch import FetchError
@@ -528,6 +604,8 @@ def create_app(settings: ServerSettings | None = None) -> FastAPI:
                 res.source = dict(source_info)
             j.result = res
             j.title = song_title(res)
+            if refine and any(t.kind != "drums" for t in res.tracks):
+                _refine(j, res)
             j.message = "解析完了"
 
         cleanup = (lambda: Path(source).unlink(missing_ok=True)) if discard_input else None
@@ -548,6 +626,20 @@ def create_app(settings: ServerSettings | None = None) -> FastAPI:
         jobs.delete(jid)
         return {"deleted": jid}
 
+    @app.post("/api/jobs/{jid}/refinement")
+    def use_refinement(jid: str, body: RefinementBody, request: Request) -> dict:
+        job = _done_job(request, jid)
+        if job.unrefined is None:
+            _error(409, "この解析には Claude の手直しがありません")
+        refined = job.result if job.refine.get("state") == "applied" else job.refine.get("refined")
+        if body.use == "original" and job.refine.get("state") == "applied":
+            job.refine = {"state": "original", "refined": job.result}
+            job.result = job.unrefined
+        elif body.use == "refined" and job.refine.get("state") == "original":
+            job.result = refined
+            job.refine = {"state": "applied"}
+        return job_view(job)
+
     @app.get("/api/jobs/{jid}/analysis.json")
     def download_analysis(jid: str, request: Request) -> Response:
         job = _done_job(request, jid)
@@ -566,7 +658,7 @@ def create_app(settings: ServerSettings | None = None) -> FastAPI:
     @app.post("/api/jobs/{jid}/scores")
     def build(jid: str, body: ScoreBody, request: Request) -> dict:
         from ..analysis.parts import PartConfig
-        from ..score import ScoreError, ScoreOptions, build_score, to_musicxml
+        from ..score import ScoreError, ScoreOptions, build_score
 
         job = _done_job(request, jid)
         parts = [PartConfig.from_dict(p.model_dump()) for p in body.parts]
@@ -586,14 +678,28 @@ def create_app(settings: ServerSettings | None = None) -> FastAPI:
         except (ScoreError, ValueError, KeyError) as e:
             _error(400, str(e).strip("\"'"))
         sid = jobs.store_score(job, score)
-        base = f"/api/jobs/{job.id}/scores/{sid}"
-        return {"id": sid, "title": score.title, "musicxml": to_musicxml(score), "measures": score.measure_count,
-                "key": score.key.japanese_name, "time_signature": str(score.time_signature),
-                "tempo": round(score.tempo, 1),
-                "parts": [{"id": p.id, "name": p.name, "instrument": p.instrument.name, "notation": p.notation,
-                           "difficulty": p.stats.get("difficulty"), "capo": p.capo, "warnings": p.warnings}
-                          for p in score.parts],
-                "warnings": score.warnings, "downloads": {fmt: f"{base}/{fmt}" for fmt in SCORE_FORMATS}}
+        return _score_view(job, sid, score, sid)
+
+    @app.post("/api/jobs/{jid}/scores/{sid}/edit")
+    def edit(jid: str, sid: str, body: EditBody, request: Request) -> dict:
+        """``ops`` is the whole edit list from the built score ``sid`` (undo = send a shorter list)."""
+        from ..score.edit import EditError, apply_edits
+
+        job = _done_job(request, jid)
+        base = job.scores.get(sid)
+        if base is None or base.edits:
+            _error(404, "編集元の楽譜が見つかりません（もう一度「楽譜を作成」してください）")
+        if not body.ops:
+            return _score_view(job, sid, base, sid)
+        origin, start = base, 0
+        prev = job.scores.get(job.edited.get(sid, ""))
+        if prev is not None and prev.edits == body.ops[:len(prev.edits)]:
+            origin, start = prev, len(prev.edits)  # only the new operations need applying
+        try:
+            score = apply_edits(origin, body.ops, start=start)
+        except EditError as e:
+            _error(400, str(e))
+        return _score_view(job, jobs.store_score(job, score, base=sid), score, sid)
 
     @app.get("/api/jobs/{jid}/scores/{sid}/{fmt}")
     def download_score(jid: str, sid: str, fmt: str, request: Request) -> Response:
@@ -665,6 +771,22 @@ def create_app(settings: ServerSettings | None = None) -> FastAPI:
         return job.summary()
 
     return app
+
+
+def _score_view(job: Job, sid: str, score, base: str) -> dict:
+    """A score for the web UI: MusicXML for the preview, download links and the editor's data."""
+    from ..score import to_musicxml
+    from ..score.edit import editor_view
+
+    url = f"/api/jobs/{job.id}/scores/{sid}"
+    return {"id": sid, "base": base, "title": score.title, "musicxml": to_musicxml(score),
+            "measures": score.measure_count, "key": score.key.japanese_name,
+            "time_signature": str(score.time_signature), "tempo": round(score.tempo, 1),
+            "parts": [{"id": p.id, "name": p.name, "instrument": p.instrument.name, "notation": p.notation,
+                       "difficulty": p.stats.get("difficulty"), "capo": p.capo, "warnings": p.warnings}
+                      for p in score.parts],
+            "warnings": score.warnings, "downloads": {fmt: f"{url}/{fmt}" for fmt in SCORE_FORMATS},
+            "edits": len(score.edits), "editor": editor_view(score)}
 
 
 def _attachment(body: bytes, filename: str, media: str) -> Response:

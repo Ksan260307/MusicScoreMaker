@@ -1,0 +1,52 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "music-score-maker"
+version = "0.1.0"
+description = "Music Score Maker: 音楽を解析して五線譜・TAB譜・アレンジ譜を作成する"
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = [
+    "numpy>=1.26",
+    "scipy>=1.11",
+    "librosa>=0.10",
+    "soundfile>=0.12",
+    "soxr>=0.3",
+    "onnxruntime>=1.16",
+    "mido>=1.3",
+    "yt-dlp>=2024.1.1",
+    "imageio-ffmpeg>=0.4.9",
+]
+
+[project.optional-dependencies]
+separation = ["demucs>=4.0"]
+server = ["fastapi>=0.110", "uvicorn>=0.27", "python-multipart>=0.0.9"]
+llm = ["anthropic>=2.17", "python-dotenv>=1.0"]
+dev = ["pytest>=8", "httpx>=0.27"]
+
+[project.scripts]
+msm = "msm.cli:main"
+
+[tool.setuptools.packages.find]
+include = ["msm*"]
+
+[tool.setuptools.package-data]
+"msm.analysis" = ["models/*.json"]  # learned drum classifier (see bench/train_drum_model.py)
+"msm.server" = ["static/*"]  # web UI (index.html, app.js, style.css)
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["."]
+addopts = "-ra --strict-markers"
+markers = [
+    "slow: end-to-end or long-running test (deselect with -m 'not slow')",
+    "demucs: needs the optional demucs package and its pretrained model",
+    "network: needs internet access (never run by default)",
+]
+filterwarnings = [
+    "ignore::DeprecationWarning",
+    "ignore::UserWarning",
+    "ignore::FutureWarning",
+]

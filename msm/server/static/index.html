@@ -1,0 +1,241 @@
+<!doctype html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Music Score Maker</title>
+<link rel="icon" href="data:,">
+<link rel="stylesheet" href="/static/style.css">
+<!--OSMD-->
+<script src="/static/app.js" defer></script>
+</head>
+<body>
+<header class="topbar">
+  <a class="brand" href="#" id="brand"><span class="logo" aria-hidden="true">𝄞</span>Music Score Maker
+    <span class="tagline">音源から楽譜をつくる</span></a>
+  <nav>
+    <button type="button" class="ghost" id="btn-new">＋ 新しい解析</button>
+    <button type="button" class="ghost" id="btn-history">履歴</button>
+  </nav>
+</header>
+
+<main id="main">
+  <!-- 1. input -->
+  <section class="card" id="sec-input">
+    <h2>音源を読み込む</h2>
+    <div class="tabs" role="tablist">
+      <button type="button" role="tab" class="tab active" data-tab="file" aria-selected="true">ファイル</button>
+      <button type="button" role="tab" class="tab" data-tab="url" aria-selected="false">URL</button>
+    </div>
+    <div class="tab-panel" data-panel="file">
+      <label class="dropzone" id="dropzone">
+        <input type="file" id="file-input" hidden>
+        <span class="dz-icon" aria-hidden="true">♪</span>
+        <span class="dz-main">音声・動画・MIDI ファイルをここにドロップ<br>またはクリックして選択</span>
+        <span class="dz-sub" id="dz-sub">MP3 / WAV / FLAC / M4A / MP4 / MIDI など。保存した解析結果・編曲の JSON も開けます。</span>
+        <span class="dz-file hidden" id="dz-file"></span>
+      </label>
+    </div>
+    <div class="tab-panel hidden" data-panel="url">
+      <label class="field">
+        <span>動画・音源の URL</span>
+        <input type="url" id="url-input" placeholder="https://..." autocomplete="off" spellcheck="false">
+      </label>
+      <p class="note">
+        権利を持っている音源、または利用が許可された音源だけを解析してください。動画サイトからのダウンロードは、
+        サイトの利用規約で制限されている場合があります。ダウンロードには yt-dlp が必要です。
+      </p>
+    </div>
+
+    <details class="advanced" id="analysis-options">
+      <summary>詳細設定</summary>
+      <div class="grid">
+        <label class="field"><span>音源分離</span>
+          <select id="opt-separation">
+            <option value="auto">自動（Demucs があれば使用）</option>
+            <option value="demucs">Demucs（高精度・時間がかかります）</option>
+            <option value="builtin">簡易分離（高速）</option>
+            <option value="none">分離しない</option>
+          </select></label>
+        <label class="field"><span>採譜エンジン</span>
+          <select id="opt-transcription">
+            <option value="auto">自動</option>
+            <option value="basic_pitch">Basic Pitch</option>
+            <option value="nmf">NMF（内蔵）</option>
+          </select></label>
+        <label class="field"><span>メロディの採譜</span>
+          <select id="opt-melody_engine">
+            <option value="auto">自動</option>
+            <option value="pyin">pYIN（単音向け）</option>
+          </select></label>
+        <label class="field"><span>コードの種類</span>
+          <select id="opt-chord_vocabulary">
+            <option value="basic">基本（メジャー・マイナー）</option>
+            <option value="standard" selected>標準（セブンスなど）</option>
+            <option value="extended">拡張（テンションなど）</option>
+          </select></label>
+        <label class="field"><span>拍子</span>
+          <input id="opt-time_signature" placeholder="自動（例: 3/4, 6/8）" list="ts-list" autocomplete="off">
+          <datalist id="ts-list"><option value="2/4"><option value="3/4"><option value="4/4"><option value="6/8"><option value="12/8"></datalist></label>
+        <label class="field"><span>テンポ（BPM の目安）</span>
+          <input id="opt-bpm" type="number" min="20" max="400" step="1" placeholder="自動"></label>
+        <label class="field"><span>調</span>
+          <input id="opt-key" placeholder="自動（例: C, Am, F#m, Bb）" autocomplete="off"></label>
+        <label class="field"><span>開始位置（秒）</span>
+          <input id="opt-offset" type="number" min="0" step="0.1" placeholder="0"></label>
+        <label class="field"><span>解析する長さ（秒）</span>
+          <input id="opt-duration" type="number" min="1" step="1" placeholder="最後まで"></label>
+        <label class="check"><input type="checkbox" id="opt-drums" checked> ドラムを解析する</label>
+      </div>
+      <p class="note hidden" id="demucs-note"></p>
+    </details>
+
+    <div class="actions">
+      <span class="error" id="input-error" role="alert"></span>
+      <button type="button" class="primary" id="btn-analyze">解析を開始</button>
+    </div>
+    <div id="recent" class="recent"></div>
+  </section>
+
+  <!-- 2. progress -->
+  <section class="card hidden" id="sec-progress">
+    <div class="progress-head">
+      <div>
+        <div class="kicker" id="prog-kind">解析</div>
+        <h2 id="prog-title"></h2>
+      </div>
+      <button type="button" class="ghost danger" id="btn-cancel">中止</button>
+    </div>
+    <div class="bar"><div class="bar-fill" id="prog-fill"></div></div>
+    <p class="prog-msg" id="prog-msg"></p>
+    <div class="error-box hidden" id="prog-error"></div>
+    <div class="actions hidden" id="prog-actions">
+      <button type="button" class="ghost" id="btn-retry">別の音源を読み込む</button>
+    </div>
+  </section>
+
+  <!-- 3. arrangement summary (arrangement jobs) -->
+  <section class="card hidden" id="sec-arrinfo"></section>
+
+  <!-- 4. analysis -->
+  <section class="card hidden" id="sec-analysis"></section>
+
+  <!-- 5. parts -->
+  <section class="card hidden" id="sec-parts">
+    <div class="card-head">
+      <h2>楽譜の設定</h2>
+      <label class="check small"><input type="checkbox" id="show-all-parts"> 他の候補も表示</label>
+    </div>
+    <p class="hint" id="parts-hint">作りたいパートにチェックを入れ、楽器・記譜法・難易度を選んでください。</p>
+    <div class="table-wrap">
+      <table class="parts" id="parts-table">
+        <thead><tr>
+          <th></th><th>パート名</th><th>元のトラック</th><th>楽器</th><th>記譜法</th><th>難易度</th>
+          <th>チューニング</th><th>カポ</th><th>オクターブ</th><th>移調</th><th></th>
+        </tr></thead>
+        <tbody></tbody>
+      </table>
+    </div>
+    <button type="button" class="ghost" id="btn-add-part">＋ パートを追加</button>
+
+    <div class="grid score-options">
+      <label class="field"><span>タイトル</span><input id="sc-title" maxlength="200"></label>
+      <label class="field"><span>作曲者</span><input id="sc-composer" maxlength="200"></label>
+      <label class="field"><span>編曲者</span><input id="sc-arranger" maxlength="200"></label>
+      <label class="field"><span>移調（全体）</span><select id="sc-transpose"></select></label>
+      <label class="field"><span>難易度（全パート）</span>
+        <select id="sc-difficulty"><option value="">パートごとの設定</option></select></label>
+      <label class="field"><span>コードネーム</span>
+        <select id="sc-chords">
+          <option value="auto">自動</option>
+          <option value="all">すべてのパートに表示</option>
+          <option value="none">表示しない（コード譜を除く）</option>
+        </select></label>
+      <label class="check"><input type="checkbox" id="sc-diagrams" checked> コードダイアグラムを表示</label>
+      <label class="check"><input type="checkbox" id="sc-autocapo"> 簡単な難易度で自動的にカポを使う</label>
+    </div>
+    <div class="actions">
+      <span class="error" id="parts-error" role="alert"></span>
+      <button type="button" class="primary" id="btn-build">楽譜を作成</button>
+    </div>
+  </section>
+
+  <!-- 6. score -->
+  <section class="card hidden" id="sec-score">
+    <div class="card-head">
+      <div>
+        <h2 id="score-title"></h2>
+        <div class="meta" id="score-meta"></div>
+      </div>
+      <div class="downloads" id="score-downloads"></div>
+    </div>
+    <div class="chips" id="score-parts"></div>
+    <ul class="warnings hidden" id="score-warnings"></ul>
+    <div class="preview-bar">
+      <span class="hint" id="preview-status"></span>
+      <span class="zoom">
+        <button type="button" class="ghost icon" id="zoom-out" aria-label="縮小">−</button>
+        <span id="zoom-label">100%</span>
+        <button type="button" class="ghost icon" id="zoom-in" aria-label="拡大">＋</button>
+      </span>
+    </div>
+    <div class="paper" id="osmd"></div>
+  </section>
+
+  <!-- 7. Claude arrangement -->
+  <section class="card hidden" id="sec-arrange">
+    <div class="card-head">
+      <h2>Claude でアレンジ</h2>
+      <span class="badge" id="claude-model"></span>
+    </div>
+    <p class="hint">指示と楽器・難易度を選ぶと、Claude（Anthropic の AI）が解析結果をもとに編曲し、そのまま楽譜にします。</p>
+    <div class="notice hidden" id="claude-status"></div>
+    <label class="field"><span>指示 <small id="instr-count">0 / 2000</small></span>
+      <textarea id="ar-instruction" rows="3" maxlength="2000"
+        placeholder="例: 弾き語り用のピアノ伴奏に。右手はメロディ、左手はシンプルなベースで。サビは少し盛り上げて"></textarea></label>
+    <div class="field"><span>楽器（選ばなければ Claude にお任せ）</span>
+      <div class="chips selectable" id="ar-instruments"></div></div>
+    <div class="grid">
+      <label class="field"><span>スタイル</span><input id="ar-style" maxlength="200" placeholder="例: ボサノバ風、しっとりしたバラード"></label>
+      <label class="field"><span>難易度</span><select id="ar-difficulty"></select></label>
+      <label class="field"><span>小節数の上限</span><input id="ar-measures" type="number" min="1" placeholder="全体"></label>
+      <label class="field"><span>考える深さ</span>
+        <select id="ar-effort">
+          <option value="low">low（速い・安い）</option>
+          <option value="medium">medium</option>
+          <option value="high" selected>high（標準）</option>
+          <option value="xhigh">xhigh</option>
+          <option value="max">max（じっくり）</option>
+        </select></label>
+      <label class="field"><span>自動修正の回数</span>
+        <select id="ar-repairs"><option>0</option><option selected>1</option><option>2</option><option>3</option></select></label>
+    </div>
+    <p class="hint" id="ar-difficulty-text"></p>
+    <p class="note cost">
+      Claude API を呼び出すと、お使いの Anthropic アカウントに利用料金が発生します（出力に誤りがあると自動修正のため追加で呼び出します）。
+      送信されるのは解析した音符・コードの情報とこの画面の指示だけで、音声ファイルやファイルの場所は送信しません。
+    </p>
+    <div class="actions">
+      <span class="error" id="arrange-error" role="alert"></span>
+      <button type="button" class="ghost" id="btn-prompt">送信内容を確認</button>
+      <button type="button" class="primary" id="btn-arrange">Claude にアレンジを依頼</button>
+    </div>
+  </section>
+</main>
+
+<aside class="drawer hidden" id="history" aria-label="履歴">
+  <div class="drawer-head"><h2>履歴</h2><button type="button" class="ghost icon" id="history-close" aria-label="閉じる">×</button></div>
+  <p class="hint">サーバーを止めると履歴は消えます。必要な楽譜はダウンロードしておいてください。</p>
+  <div id="history-list"></div>
+</aside>
+
+<dialog id="dialog">
+  <form method="dialog" class="dialog-body">
+    <h2 id="dialog-title"></h2>
+    <div id="dialog-content"></div>
+    <div class="actions" id="dialog-actions"></div>
+  </form>
+</dialog>
+<div class="toast" id="toast" role="status" aria-live="polite"></div>
+</body>
+</html>

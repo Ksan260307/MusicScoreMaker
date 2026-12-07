@@ -1,0 +1,14 @@
+# 任意機能
+# 高精度音源分離（ボーカル/ベース/ドラム/伴奏）。初回実行時に学習済み重み（約 80 MB）を自動ダウンロードします。
+demucs>=4.0
+torch>=2.1
+
+# Web UI（msm serve）
+fastapi>=0.110
+uvicorn>=0.27
+python-multipart>=0.0.9
+
+# Claude によるアレンジ（msm arrange）。認証は環境変数 ANTHROPIC_API_KEY か ant auth login のサインイン。
+# structured outputs（output_config）を使うため新しい SDK が必要です。
+anthropic>=2.17
+python-dotenv>=1.0

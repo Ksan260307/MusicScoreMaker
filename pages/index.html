@@ -1,0 +1,99 @@
+<!doctype html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="Content-Security-Policy"
+  content="default-src 'self'; script-src 'self' https://cdn.jsdelivr.net; style-src 'self' 'unsafe-inline'; img-src 'self' data:; media-src 'self'; connect-src 'self'; object-src 'none'; base-uri 'none'; form-action 'none'">
+<meta name="referrer" content="no-referrer">
+<meta name="description" content="Music Score Maker: 音源・動画・MIDI を解析して、五線譜・TAB譜・コード譜を難易度別に作るアプリ。Claude によるアレンジにも対応。">
+<title>Music Score Maker — 音源から楽譜をつくる</title>
+<link rel="icon" href="data:,">
+<link rel="stylesheet" href="assets/site.css">
+<!--OSMD-->
+<script src="assets/site.js" defer></script>
+</head>
+<body>
+<header class="topbar">
+  <a class="brand" href="#top"><span class="logo" aria-hidden="true">𝄞</span>Music Score Maker</a>
+  <nav>
+    <a href="#features">機能</a>
+    <a href="#demo">デモ</a>
+    <a href="#start">使い方</a>
+    <a href="{{REPO_URL}}" id="repo-link" rel="noopener">GitHub</a>
+  </nav>
+</header>
+
+<main id="top">
+  <section class="hero">
+    <p class="kicker">v{{VERSION}}・オープンソース</p>
+    <h1>音源から、弾ける楽譜を。</h1>
+    <p class="lead">音声・動画・MIDI・URL を解析して、テンポ・拍子・調・コード進行と各パートの音符を取り出し、
+      五線譜・ギター/ベース/ウクレレの TAB 譜・ピアノ譜・ドラム譜・コード譜を作ります。
+      難易度は 1〜5 で調整でき、Claude（AI）に好きなスタイルでアレンジしてもらうこともできます。</p>
+    <div class="cta">
+      <a class="button primary" href="#demo">デモの楽譜を見る</a>
+      <a class="button" href="#start">自分の PC で使う</a>
+    </div>
+  </section>
+
+  <section id="features" class="section">
+    <h2>できること</h2>
+    <div class="features">
+      <article class="feature"><h3>解析</h3>
+        <p>音源分離（Demucs または内蔵の簡易分離）、テンポ・拍子・調・コードの判定、メロディ・ベース・伴奏・ドラムの採譜。</p></article>
+      <article class="feature"><h3>楽譜</h3>
+        <p>五線譜・TAB 譜・大譜表・ドラム譜・コード譜（ダイアグラム付き）。運指・カポ・変則チューニング・移調楽器にも対応。</p></article>
+      <article class="feature"><h3>難易度 1〜5</h3>
+        <p>5 は演奏どおり、3 は 8 分音符まで、1 は 2 分音符とルート音。弾ける人に合わせて同じ曲を書き分けます。</p></article>
+      <article class="feature"><h3>Claude でアレンジ</h3>
+        <p>「しっとりしたピアノソロに」「ボサノバ風のバンド編成に」などの指示から編曲し、そのまま楽譜にします。</p></article>
+      <article class="feature"><h3>Web 画面</h3>
+        <p>ブラウザでファイルをドロップするだけ。楽譜のプレビューと MusicXML / MIDI のダウンロード。</p></article>
+      <article class="feature"><h3>書き出し</h3>
+        <p>MusicXML 4.0（MuseScore などで開けます）・MIDI・JSON。解析結果や編曲データを保存して作り直せます。</p></article>
+    </div>
+  </section>
+
+  <section id="demo" class="section">
+    <h2>デモ</h2>
+    <p class="hint">テスト用に合成した音源を、このページを作るたびに最新のプログラムで<strong>音声として解析</strong>し、楽譜にしたものです
+      （GitHub Actions で自動生成。音源分離は内蔵の簡易分離）。自分の音源を解析するには、下の「使い方」で PC にインストールしてください。</p>
+    <div class="tabs" id="demo-tabs" role="tablist"></div>
+    <div class="card" id="demo-body">
+      <p class="hint" id="demo-loading">デモを読み込んでいます…</p>
+    </div>
+  </section>
+
+  <section id="start" class="section">
+    <h2>使い方</h2>
+    <p>Python 3.10 以上が必要です。Windows（PowerShell）の例です。</p>
+    <ol class="steps">
+      <li>リポジトリを取得して、仮想環境を作ります。
+        <pre><code>git clone {{REPO_URL}}.git
+cd MusicScoreMaker
+python -m venv .venv</code></pre></li>
+      <li>必要なパッケージを入れます（2 行目は高精度な採譜モデル、3 行目は Web 画面・Claude 連携・Demucs）。
+        <pre><code>.venv\Scripts\python -m pip install -r requirements.txt
+.venv\Scripts\python -m pip install --no-deps basic-pitch==0.4.0
+.venv\Scripts\python -m pip install -r requirements-optional.txt</code></pre></li>
+      <li>Web 画面を起動すると、ブラウザで <code>http://127.0.0.1:8000/</code> が開きます。
+        <pre><code>.venv\Scripts\python -m msm serve --open</code></pre></li>
+    </ol>
+    <p class="hint">コマンドラインでも使えます（<code>msm analyze</code> / <code>msm score</code> / <code>msm arrange</code>）。
+      詳しくはリポジトリの README をご覧ください。Claude によるアレンジには Anthropic の API キーが必要で、利用料金がかかります。</p>
+  </section>
+
+  <section class="section note">
+    <h2>著作権について</h2>
+    <p>解析は、権利を持っている、または利用が許諾されている音源に限って行ってください。動画共有サービスからのダウンロードは
+      各サービスの利用規約で制限されている場合があります。作成した楽譜の利用も、原曲の著作権に注意してください。</p>
+  </section>
+</main>
+
+<footer class="footer">
+  <span id="build-info">Music Score Maker v{{VERSION}}</span>
+  <span>楽譜の表示: <a href="https://opensheetmusicdisplay.org/" rel="noopener">OpenSheetMusicDisplay</a></span>
+</footer>
+</body>
+</html>

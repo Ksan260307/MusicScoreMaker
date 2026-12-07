@@ -1,0 +1,30 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+build/
+dist/
+
+# 仮想環境・ツール
+.venv/
+venv/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+
+# 秘密情報
+.env
+.env.*
+
+# 解析データ・出力
+data/
+*.analysis.json
+downloads/
+
+# GitHub Pages のビルド結果（scripts/build_pages.py）
+_site/
+
+# Claude Code の個人設定
+.claude/settings.local.json

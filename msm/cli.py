@@ -1,0 +1,528 @@
+"""Command line interface.
+
+  python -m msm analyze <file|URL> [-o result.json]
+  python -m msm score <file|URL|result.json> [-o score.musicxml] [--difficulty 2] [--part ...]
+  python -m msm arrange <file|URL|result.json|x.arrangement.json> [-i "ピアノソロに"] [--instrument piano]
+  python -m msm serve [--port 8000] [--open]          Web UI（ブラウザで http://127.0.0.1:8000 を開く）
+"""
+
+from __future__ import annotations
+
+import argparse
+import sys
+import time
+from pathlib import Path
+
+from . import __version__
+
+
+def _build_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(prog="msm", description="Music Score Maker — 音楽解析エンジン")
+    p.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
+    sub = p.add_subparsers(dest="command", required=True)
+
+    a = sub.add_parser("analyze", help="音声/動画/MIDI ファイルまたは URL を解析して JSON を出力")
+    a.add_argument("source", help="ファイルパスまたは URL（YouTube など）")
+    a.add_argument("-o", "--output", help="解析結果 JSON の保存先（省略時は <名前>.analysis.json）")
+    _add_analysis_args(a)
+
+    s = sub.add_parser("score", help="楽譜（MusicXML / MIDI）を作成",
+                       description="解析結果 JSON、または音声/動画/MIDI/URL から楽譜を作成します。")
+    s.add_argument("source", help="解析結果 JSON（msm analyze の出力）、ファイルパスまたは URL")
+    s.add_argument("-o", "--output", help="保存先（.musicxml / .mxl / .mid / .json。省略時は <名前>.musicxml）")
+    s.add_argument("--parts", default="recommended",
+                   help="recommended（おすすめ）/ all（提案すべて）/ 提案 ID のカンマ区切り（例: p1,p4）")
+    s.add_argument("--part", action="append", default=[], metavar="SPEC",
+                   help="パートを追加（例: source=vocals,instrument=guitar,notation=tab,difficulty=2,capo=2）")
+    s.add_argument("--list-parts", action="store_true", help="パートの提案を表示して終了")
+    s.add_argument("--difficulty", type=int, choices=[1, 2, 3, 4, 5], help="全パートの難易度（1=易〜5=原曲どおり）")
+    s.add_argument("--transpose", type=int, default=0, help="移調（半音）")
+    s.add_argument("--title", help="曲名")
+    s.add_argument("--composer", help="作曲者")
+    s.add_argument("--chord-symbols", default="auto", choices=["auto", "all", "none"], help="コードネームの表示")
+    s.add_argument("--no-diagrams", action="store_true", help="コードダイアグラムを付けない")
+    s.add_argument("--auto-capo", action="store_true", help="やさしいコード譜でカポ位置を自動で選ぶ")
+    s.add_argument("--midi", help="MIDI ファイルも保存する")
+    s.add_argument("--save-analysis", help="（音声から作成するとき）解析結果 JSON も保存する")
+    _add_analysis_args(s)
+
+    r = sub.add_parser("arrange", help="Claude に編曲してもらい楽譜を作成（要 ANTHROPIC_API_KEY）",
+                       description="解析結果をもとに Claude（Anthropic の LLM）が編曲し、その楽譜を作成します。"
+                                   "Claude には解析結果の要約（調・テンポ・コード・各パートの音符）と依頼内容だけを送ります。"
+                                   "保存した編曲 JSON（*.arrangement.json）を指定すると API を呼ばずに楽譜だけを作り直します。")
+    r.add_argument("source", help="解析結果 JSON、編曲 JSON（*.arrangement.json）、ファイルパスまたは URL")
+    r.add_argument("-o", "--output", help="保存先（.musicxml / .mxl / .mid / .json。省略時は <名前>.arranged.musicxml）")
+    r.add_argument("-i", "--instruction", default="", help="編曲の要望（例: \"しっとりしたピアノソロに\"）")
+    r.add_argument("--instrument", action="append", default=[], metavar="ID",
+                   help="使う楽器（繰り返し指定可: --instrument piano --instrument flute）。省略時は Claude が選ぶ")
+    r.add_argument("--style", default="", help="スタイル（例: ボサノバ、ジャズ、ロック）")
+    r.add_argument("--difficulty", type=int, choices=[1, 2, 3, 4, 5],
+                   help="難易度（1=入門〜5=上級、既定 3。編曲 JSON から作り直すときは保存時の難易度）")
+    r.add_argument("--max-measures", type=int, help="最初の N 小節だけを編曲する（長い曲の試し書きに）")
+    r.add_argument("--title", help="曲名")
+    r.add_argument("--composer", help="作曲者")
+    r.add_argument("--arranger", default="Claude", help="編曲者の表記（既定: Claude）")
+    r.add_argument("--transpose", type=int, default=0, help="楽譜全体の移調（半音）")
+    r.add_argument("--chord-symbols", default="auto", choices=["auto", "all", "none"], help="コードネームの表示")
+    r.add_argument("--no-diagrams", action="store_true", help="コードダイアグラムを付けない")
+    r.add_argument("--midi", help="MIDI ファイルも保存する")
+    r.add_argument("--save-arrangement", help="編曲 JSON の保存先（省略時は <出力名>.arrangement.json）")
+    r.add_argument("--save-analysis", help="（音声から作成するとき）解析結果 JSON も保存する")
+    r.add_argument("--show-prompt", action="store_true", help="Claude に送る内容を表示して終了（API は呼びません）")
+    r.add_argument("--model", default=None, help="Claude のモデル（既定: claude-opus-5-5）")
+    r.add_argument("--effort", default="high", choices=["low", "medium", "high", "xhigh", "max"],
+                   help="Claude の思考の深さ（既定: high）")
+    r.add_argument("--max-repairs", type=int, default=1, help="問題があったときに Claude に直してもらう回数（既定 1）")
+    r.add_argument("--max-tokens", type=int, default=64000, help="Claude の出力トークン上限（既定 64000）")
+    _add_analysis_args(r)
+
+    w = sub.add_parser("serve", help="Web UI を起動（ブラウザで操作）",
+                       description="ローカルで Web UI を起動します。既定では自分の PC（127.0.0.1）からだけ使えます。")
+    w.add_argument("--host", default="127.0.0.1", help="待ち受けるアドレス（既定: 127.0.0.1 = この PC のみ）")
+    w.add_argument("--port", type=int, default=8000, help="ポート番号（既定: 8000）")
+    w.add_argument("--open", action="store_true", help="起動後にブラウザで開く")
+    w.add_argument("--data-dir", help="アップロードと作成した楽譜を置くフォルダ（既定: 一時フォルダの msm-web）")
+    w.add_argument("--workers", type=int, default=1, help="同時に実行する解析・アレンジの数（既定: 1）")
+    w.add_argument("--max-upload-mb", type=int, default=300, help="アップロードの上限 MB（既定: 300）")
+    w.add_argument("--allow-host", action="append", default=[], metavar="HOST",
+                   help="受け付ける Host 名を追加（--host 0.0.0.0 で LAN から使うときなど。複数指定可）")
+    w.add_argument("--no-preview", action="store_true",
+                   help="楽譜プレビュー（CDN から OpenSheetMusicDisplay を読み込む）を使わない")
+    w.add_argument("--osmd-url", help="OpenSheetMusicDisplay の読み込み元を変更（自前で配信する場合など）")
+    return p
+
+
+def _add_analysis_args(a: argparse.ArgumentParser) -> None:
+    a.add_argument("--separation", default="auto", choices=["auto", "demucs", "builtin", "none"],
+                   help="音源分離の方式（既定: auto = Demucs があれば使用）")
+    a.add_argument("--melody-engine", default="auto", choices=["auto", "pyin"])
+    a.add_argument("--transcription", default="auto", choices=["auto", "basic_pitch", "nmf"])
+    a.add_argument("--key", help="調を指定（例: C, Am, F#m）")
+    a.add_argument("--time-signature", help="拍子を指定（例: 3/4, 6/8）")
+    a.add_argument("--bpm", type=float, help="テンポのヒント（拍/分）")
+    a.add_argument("--offset", type=float, default=0.0, help="解析開始位置（秒）")
+    a.add_argument("--duration", type=float, help="解析する長さ（秒）")
+    a.add_argument("--chords", default="standard", choices=["basic", "standard", "extended"],
+                   help="コードの語彙")
+    a.add_argument("--no-drums", action="store_true", help="ドラム採譜を行わない")
+    a.add_argument("-q", "--quiet", action="store_true", help="進捗を表示しない")
+
+
+def _summary(res) -> str:
+    lines = [
+        f"テンポ: {res.tempo:.1f} BPM   拍子: {res.time_signature}   調: {res.key.japanese_name} ({res.key.name})"
+        f"   信頼度: {res.key_confidence:.2f}",
+        f"長さ: {res.duration:.1f} 秒 / {res.grid.measure_count} 小節   分離: {res.separation.get('engine')}",
+        "コード: " + " | ".join(c.label(res.key) for c in res.chord_chart[:16])
+        + (" ..." if len(res.chord_chart) > 16 else ""),
+        "トラック:",
+    ]
+    for t in res.tracks:
+        n = len(t.drum_hits) if t.kind == "drums" else len(t.notes)
+        lines.append(f"  - {t.label or t.name} [{t.kind}] {n} {'打' if t.kind == 'drums' else '音'}"
+                     f"  ({t.engine})")
+    rec = [s for s in res.part_suggestions() if s.recommended]
+    if rec:
+        lines.append("おすすめパート:")
+        for s in rec:
+            lines.append(f"  - {s.part.name}: {s.to_dict()['instrument_name']} / {s.to_dict()['notation_label']}")
+    for w in res.warnings:
+        lines.append(f"注意: {w}")
+    return "\n".join(lines)
+
+
+def _analysis_options(args):
+    from .analysis.pipeline import AnalysisOptions
+
+    return AnalysisOptions(separation=args.separation, melody_engine=args.melody_engine,
+                           transcription=args.transcription, key=args.key, time_signature=args.time_signature,
+                           bpm=args.bpm, offset=args.offset, duration=args.duration, chord_vocabulary=args.chords,
+                           drums=not args.no_drums)
+
+
+def _run_analysis(args):
+    """Analyse ``args.source``; returns the result or an exit code."""
+    from .analysis.pipeline import AnalysisError, analyze
+    from .audio.fetch import FetchError
+    from .audio.io import AudioLoadError
+    from .audio.midi_io import MidiLoadError
+
+    last = {"pct": -1}
+
+    def progress(message: str, frac: float) -> None:
+        pct = int(frac * 100)
+        if not args.quiet and pct != last["pct"]:
+            last["pct"] = pct
+            print(f"\r[{pct:3d}%] {message}\033[K", end="", file=sys.stderr, flush=True)
+
+    try:
+        res = analyze(args.source, _analysis_options(args), progress)
+    except (AnalysisError, AudioLoadError, FetchError, MidiLoadError, ValueError) as e:
+        if not args.quiet:
+            print(file=sys.stderr)
+        print(f"エラー: {e}", file=sys.stderr)
+        return 2
+    if not args.quiet:
+        print(file=sys.stderr)
+    return res
+
+
+def _stem(source: str) -> str:
+    from .analysis.pipeline import is_url
+
+    if is_url(source):
+        return "url"
+    name = Path(source).name
+    for suffix in (".analysis.json", ".json"):
+        if name.endswith(suffix):
+            return name[: -len(suffix)]
+    return Path(source).stem
+
+
+def cmd_analyze(args) -> int:
+    t0 = time.perf_counter()
+    res = _run_analysis(args)
+    if isinstance(res, int):
+        return res
+    out = Path(args.output) if args.output else Path(f"{_stem(args.source)}.analysis.json")
+    res.save(out)
+    print(_summary(res))
+    print(f"保存しました: {out}  ({time.perf_counter() - t0:.1f} 秒)")
+    return 0
+
+
+PART_KEYS = {"source", "instrument", "notation", "name", "tuning", "capo", "octave", "octave_shift", "transpose",
+             "difficulty", "id"}
+
+
+def parse_part_spec(spec: str, index: int):
+    """'source=vocals,instrument=guitar,notation=tab,difficulty=2' -> PartConfig."""
+    from .analysis.parts import PartConfig
+    from .instruments import get_instrument
+
+    fields: dict[str, str] = {}
+    for item in spec.split(","):
+        if not item.strip():
+            continue
+        if "=" not in item:
+            raise ValueError(f"パート指定は key=value 形式で書いてください: {item!r}")
+        k, v = (x.strip() for x in item.split("=", 1))
+        if k not in PART_KEYS:
+            raise ValueError(f"パート指定に未知の項目があります: {k}（使える項目: {', '.join(sorted(PART_KEYS))}）")
+        fields[k] = v
+    if "source" not in fields or "instrument" not in fields:
+        raise ValueError("パート指定には source と instrument が必要です")
+    try:
+        inst = get_instrument(fields["instrument"])
+    except KeyError as e:
+        raise ValueError(str(e).strip("\"'")) from None
+    try:
+        return PartConfig(id=fields.get("id", f"c{index + 1}"), source=fields["source"], instrument=inst.id,
+                          notation=fields.get("notation", "chords" if fields["source"] == "chords"
+                                              else inst.default_notation),
+                          name=fields.get("name", ""), tuning=fields.get("tuning"),
+                          capo=int(fields.get("capo", 0)),
+                          octave_shift=int(fields.get("octave_shift", fields.get("octave", 0))),
+                          transpose=int(fields.get("transpose", 0)), difficulty=int(fields.get("difficulty", 3)))
+    except ValueError as e:
+        raise ValueError(f"パート指定の数値が不正です: {e}") from None
+
+
+def _select_parts(res, args):
+    sugg = res.part_suggestions()
+    if args.parts == "recommended":
+        parts = [s.part for s in sugg if s.recommended]
+    elif args.parts == "all":
+        parts = [s.part for s in sugg]
+        for p in parts:
+            p.enabled = True
+    elif args.parts in ("", "none"):
+        parts = []
+    else:
+        wanted = [x.strip() for x in args.parts.split(",") if x.strip()]
+        by_id = {s.part.id: s.part for s in sugg}
+        missing = [w for w in wanted if w not in by_id]
+        if missing:
+            raise ValueError(f"パート提案に存在しない ID です: {', '.join(missing)}（--list-parts で確認できます）")
+        parts = [by_id[w] for w in wanted]
+        for p in parts:
+            p.enabled = True
+    parts += [parse_part_spec(spec, i) for i, spec in enumerate(args.part)]
+    return parts
+
+
+def _list_parts(res) -> str:
+    lines = ["パートの提案（* = おすすめ）:"]
+    for s in res.part_suggestions():
+        d = s.to_dict()
+        lines.append(f"  {'*' if s.recommended else ' '} {s.part.id:4s} {s.part.name}: {d['instrument_name']} / "
+                     f"{d['notation_label']}  [source={s.part.source}, 音域内 {s.in_range_ratio:.0%}]  {s.reason}")
+    lines.append("トラック: " + ", ".join(f"{t.name}({t.kind})" for t in res.tracks)
+                 + (" , chords" if res.chord_chart else ""))
+    return "\n".join(lines)
+
+
+def _load_or_analyze(args):
+    """An analysis result from a saved JSON or a fresh analysis; returns an exit code on failure."""
+    from .analysis.pipeline import AnalysisError, AnalysisResult
+
+    if args.source.lower().endswith(".json") and Path(args.source).is_file():
+        try:
+            return AnalysisResult.load(args.source)
+        except (AnalysisError, OSError, ValueError, KeyError, TypeError) as e:
+            print(f"エラー: 解析結果 JSON を読み込めませんでした: {e}", file=sys.stderr)
+            return 2
+    res = _run_analysis(args)
+    if isinstance(res, int):
+        return res
+    if args.save_analysis:
+        res.save(args.save_analysis)
+    return res
+
+
+def _write_score(score, out: Path, midi: str | None) -> Path:
+    from .score import score_to_midi, write_musicxml
+
+    suffix = out.suffix.lower()
+    if suffix in (".mid", ".midi"):
+        score_to_midi(score, out)
+    elif suffix == ".json":
+        import json
+
+        out.write_text(json.dumps(score.to_dict(), ensure_ascii=False, indent=1), encoding="utf-8")
+    else:
+        if suffix not in (".musicxml", ".xml", ".mxl"):
+            out = out.with_suffix(".musicxml")
+        write_musicxml(score, out)
+    if midi:
+        score_to_midi(score, midi)
+    return out
+
+
+def _print_score(score) -> None:
+    print(f"曲名: {score.title}   調: {score.key.japanese_name}   拍子: {score.time_signature}   "
+          f"テンポ: {score.tempo:.0f}   {score.measure_count} 小節")
+    for p in score.parts:
+        extra = f"  カポ {p.capo}" if p.capo else ""
+        print(f"  - {p.name}: {p.instrument.name} / {p.notation} / 難易度 {p.stats.get('difficulty')}{extra}")
+    for w in score.warnings:
+        print(f"注意: {w}")
+
+
+def cmd_score(args) -> int:
+    from .score import ScoreError, ScoreOptions, build_score
+
+    t0 = time.perf_counter()
+    res = _load_or_analyze(args)
+    if isinstance(res, int):
+        return res
+    if args.list_parts:
+        print(_list_parts(res))
+        return 0
+    try:
+        parts = _select_parts(res, args)
+        opts = ScoreOptions(title=args.title or "", composer=args.composer or "", transpose=args.transpose,
+                            difficulty=args.difficulty, chord_symbols=args.chord_symbols,
+                            chord_diagrams=not args.no_diagrams, auto_capo=args.auto_capo)
+        score = build_score(res, parts, opts)
+    except (ScoreError, ValueError) as e:
+        print(f"エラー: {e}", file=sys.stderr)
+        return 2
+    out = _write_score(score, Path(args.output) if args.output else Path(f"{_stem(args.source)}.musicxml"),
+                       args.midi)
+    _print_score(score)
+    print(f"保存しました: {out}" + (f" , {args.midi}" if args.midi else "")
+          + f"  ({time.perf_counter() - t0:.1f} 秒)")
+    return 0
+
+
+ARRANGEMENT_SUFFIX = ".arrangement.json"
+
+
+def _arrangement_stem(source: str) -> str:
+    name = Path(source).name
+    if name.endswith(ARRANGEMENT_SUFFIX):
+        return name[: -len(ARRANGEMENT_SUFFIX)]
+    return _stem(source)
+
+
+def _usage_line(usage: dict) -> str:
+    if not usage:
+        return ""
+    cached = usage.get("cache_read_input_tokens", 0)
+    written = usage.get("cache_creation_input_tokens", 0)
+    total_in = usage.get("input_tokens", 0) + cached + written
+    return (f"トークン: 入力 {total_in:,}（うちキャッシュ読込 {cached:,}）/ 出力 {usage.get('output_tokens', 0):,}")
+
+
+def cmd_arrange(args) -> int:
+    from .arrange import (DEFAULT_MODEL, SYSTEM_PROMPT, ArrangeError, ArrangeOptions, ArrangeRequest, Arrangement,
+                          arrange, arrangement_result, build_user_message, compile_arrangement)
+    from .arrange.context import song_title
+    from .score import ScoreError, ScoreOptions, build_score
+
+    t0 = time.perf_counter()
+    request = ArrangeRequest(instruction=args.instruction, instruments=list(args.instrument),
+                             difficulty=args.difficulty or 3, style=args.style, max_measures=args.max_measures)
+    try:
+        request.validate()
+    except (ValueError, KeyError) as e:
+        print(f"エラー: {str(e).strip(chr(34) + chr(39))}", file=sys.stderr)
+        return 2
+
+    usage: dict = {}
+    if args.source.lower().endswith(ARRANGEMENT_SUFFIX) and Path(args.source).is_file():
+        # re-render a saved arrangement: no analysis, no API call
+        try:
+            arr = Arrangement.load(args.source)
+        except (OSError, ValueError, KeyError, TypeError) as e:
+            print(f"エラー: 編曲 JSON を読み込めませんでした: {e}", file=sys.stderr)
+            return 2
+        level = int(args.difficulty or (arr.meta.get("request") or {}).get("difficulty") or 3)
+        compiled = compile_arrangement(arr, difficulty=level)
+        if not compiled.usable:
+            print("エラー: 編曲 JSON に楽譜にできるパートがありません: " + " / ".join(compiled.errors[:3]),
+                  file=sys.stderr)
+            return 2
+        song = str((arr.meta.get("source") or {}).get("title") or _arrangement_stem(args.source))
+        result, parts = arrangement_result(arr, compiled, arr.meta.get("source"))
+        warnings = compiled.problems
+        saved_arrangement = None
+    else:
+        res = _load_or_analyze(args)
+        if isinstance(res, int):
+            return res
+        if args.show_prompt:
+            print("===== system =====")
+            print(SYSTEM_PROMPT)
+            print("===== user =====")
+            print(build_user_message(res, request))
+            return 0
+        options = ArrangeOptions(model=args.model or DEFAULT_MODEL, effort=args.effort,
+                                 max_tokens=args.max_tokens, max_repairs=args.max_repairs)
+        if not args.quiet:
+            print(f"Claude（{options.model}）に解析結果の要約と依頼内容を送って編曲を依頼します…", file=sys.stderr)
+        try:
+            outcome = arrange(res, request, options,
+                              progress=None if args.quiet else (lambda m: print(m, file=sys.stderr, flush=True)))
+        except ArrangeError as e:
+            print(f"エラー: {e}", file=sys.stderr)
+            return 2
+        arr, result, parts, warnings, usage = (outcome.arrangement, outcome.result, outcome.parts,
+                                               outcome.warnings, outcome.usage)
+        song = song_title(res)
+        saved_arrangement = True
+
+    out = Path(args.output) if args.output else Path(f"{_arrangement_stem(args.source)}.arranged.musicxml")
+    if saved_arrangement:
+        arr_path = Path(args.save_arrangement) if args.save_arrangement else _with_name_suffix(out, ARRANGEMENT_SUFFIX)
+        arr.save(arr_path)
+        saved_arrangement = arr_path
+    title = args.title or (f"{song}（{arr.title}）" if arr.title and song else (arr.title or song))
+    try:
+        opts = ScoreOptions(title=title, composer=args.composer or "", arranger=args.arranger or "",
+                            transpose=args.transpose, chord_symbols=args.chord_symbols,
+                            chord_diagrams=not args.no_diagrams)
+        score = build_score(result, parts, opts)
+    except (ScoreError, ValueError) as e:
+        print(f"エラー: {e}", file=sys.stderr)
+        return 2
+    out = _write_score(score, out, args.midi)
+    print(f"編曲: {arr.title}")
+    if arr.summary:
+        print(f"  {arr.summary}")
+    _print_score(score)
+    for w in warnings:
+        print(f"編曲の注意: {w}")
+    line = _usage_line(usage)
+    if line:
+        print(line)
+    if saved_arrangement:
+        print(f"編曲 JSON: {saved_arrangement}（msm arrange {saved_arrangement} で API を使わずに楽譜を作り直せます）")
+    print(f"保存しました: {out}" + (f" , {args.midi}" if args.midi else "")
+          + f"  ({time.perf_counter() - t0:.1f} 秒)")
+    return 0
+
+
+def _with_name_suffix(path: Path, suffix: str) -> Path:
+    """song.arranged.musicxml -> song.arrangement.json (keeps the directory)."""
+    name = path.name
+    for ext in (".musicxml", ".mxl", ".xml", ".mid", ".midi", ".json"):
+        if name.lower().endswith(ext):
+            name = name[: -len(ext)]
+            break
+    if name.endswith(".arranged"):
+        name = name[: -len(".arranged")]
+    return path.with_name(name + suffix)
+
+
+LOOPBACK = {"127.0.0.1", "localhost", "::1"}
+
+
+def cmd_serve(args) -> int:
+    try:
+        import uvicorn
+
+        from .server import ServerSettings, create_app
+        from .server.app import LOCAL_HOSTS
+    except ImportError as e:
+        print(f"エラー: Web UI に必要なパッケージがありません（{e.name}）。"
+              "pip install fastapi uvicorn python-multipart を実行してください。", file=sys.stderr)
+        return 1
+    if not 1 <= args.port <= 65535:
+        print("エラー: ポート番号は 1〜65535 で指定してください", file=sys.stderr)
+        return 2
+    if args.workers < 1 or args.max_upload_mb < 1:
+        print("エラー: --workers と --max-upload-mb は 1 以上で指定してください", file=sys.stderr)
+        return 2
+    hosts = list(LOCAL_HOSTS) + list(args.allow_host)
+    if args.host not in LOOPBACK and args.host not in ("0.0.0.0", "::"):
+        hosts.append(args.host)
+    settings = ServerSettings(data_dir=Path(args.data_dir) if args.data_dir else None, workers=args.workers,
+                              max_upload_mb=args.max_upload_mb, allowed_hosts=hosts)
+    if args.no_preview:
+        settings.osmd_url = ""
+    elif args.osmd_url:
+        settings.osmd_url, settings.osmd_integrity = args.osmd_url, None
+    app = create_app(settings)
+    shown = "127.0.0.1" if args.host in ("0.0.0.0", "::") else args.host
+    url = f"http://{'[' + shown + ']' if ':' in shown else shown}:{args.port}/"
+    print(f"Music Score Maker の Web UI: {url}  （Ctrl+C で終了）")
+    if args.host not in LOOPBACK:
+        print("注意: この PC 以外からもアクセスできるアドレスで起動しています。認証はありません。"
+              "信頼できるネットワークでだけ使ってください。", file=sys.stderr)
+        if args.host in ("0.0.0.0", "::") and not args.allow_host:
+            print("　　　他の端末から開くときは、その端末で使う Host 名（IP アドレスなど）を --allow-host で指定してください。",
+                  file=sys.stderr)
+    if not settings.osmd_url:
+        print("楽譜プレビューは無効です（MusicXML をダウンロードして表示してください）。")
+    if args.open:
+        import threading
+        import webbrowser
+
+        threading.Timer(1.2, webbrowser.open, args=(url,)).start()
+    try:
+        uvicorn.run(app, host=args.host, port=args.port, log_level="warning", access_log=False)
+    except KeyboardInterrupt:  # pragma: no cover
+        pass
+    return 0
+
+
+def main(argv: list[str] | None = None) -> int:
+    for stream in (sys.stdout, sys.stderr):  # consoles without UTF-8 (cp932) must not crash on symbols
+        try:
+            stream.reconfigure(errors="replace")
+        except (AttributeError, ValueError):
+            pass
+    args = _build_parser().parse_args(argv)
+    if args.command == "score":
+        return cmd_score(args)
+    if args.command == "arrange":
+        return cmd_arrange(args)
+    if args.command == "serve":
+        return cmd_serve(args)
+    return cmd_analyze(args)
+
+
+if __name__ == "__main__":  # pragma: no cover
+    sys.exit(main())

@@ -1,0 +1,19 @@
+# Music Score Maker — 解析エンジンの依存パッケージ
+#   pip install -r requirements.txt
+#   pip install --no-deps basic-pitch==0.4.0   # 高精度な多声採譜（ONNX モデルのみ使用。TensorFlow は不要）
+#   pip install -r requirements-optional.txt   # 任意: Demucs（高精度音源分離）・サーバー・Claude 連携
+
+numpy>=1.26
+scipy>=1.11
+librosa>=0.10
+numba>=0.59
+soundfile>=0.12
+soxr>=0.3
+onnxruntime>=1.16
+mido>=1.3
+yt-dlp>=2024.1.1
+imageio-ffmpeg>=0.4.9
+
+# テスト
+pytest>=8
+httpx>=0.27

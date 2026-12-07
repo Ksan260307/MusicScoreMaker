@@ -165,29 +165,40 @@ class JobManager:
                 job.progress = max(job.progress, min(1.0, max(0.0, float(frac))))
         return report
 
-    def run(self, job: Job, work: Callable[[Job], None], errors: tuple[type[BaseException], ...] = ()) -> Job:
-        """Run ``work(job)`` in the background; ``errors`` are expected failures with a user-facing message."""
+    def run(self, job: Job, work: Callable[[Job], None], errors: tuple[type[BaseException], ...] = (),
+            cleanup: Callable[[], None] | None = None) -> Job:
+        """Run ``work(job)`` in the background; ``errors`` are expected failures with a user-facing message.
+
+        ``cleanup`` runs once the job is over, whatever happened (also when it was cancelled before it started).
+        """
         def task():
-            if job.cancel_requested or job.status == "cancelled":
-                return
-            job.status, job.message = "running", "開始しています…"
             try:
-                work(job)
-            except JobCancelled:
-                job.status, job.message = "cancelled", "中止しました"
-            except errors as e:  # noqa: B030 - tuple of exception types
-                job.status, job.error, job.message = "error", str(e) or e.__class__.__name__, "失敗しました"
-            except Exception as e:  # noqa: BLE001 - unexpected: report, never crash the worker
-                job.status, job.message = "error", "失敗しました"
-                job.error = f"予期しないエラーが発生しました（{e.__class__.__name__}: {e}）"
-            else:
-                if job.cancel_requested:
+                if job.cancel_requested or job.status == "cancelled":
+                    return
+                job.status, job.message = "running", "開始しています…"
+                try:
+                    work(job)
+                except JobCancelled:
                     job.status, job.message = "cancelled", "中止しました"
+                except errors as e:  # noqa: B030 - tuple of exception types
+                    job.status, job.error, job.message = "error", str(e) or e.__class__.__name__, "失敗しました"
+                except Exception as e:  # noqa: BLE001 - unexpected: report, never crash the worker
+                    job.status, job.message = "error", "失敗しました"
+                    job.error = f"予期しないエラーが発生しました（{e.__class__.__name__}: {e}）"
                 else:
-                    job.status, job.progress = "done", 1.0
-                    job.message = job.message if job.message.endswith("完了") else "完了"
+                    if job.cancel_requested:
+                        job.status, job.message = "cancelled", "中止しました"
+                    else:
+                        job.status, job.progress = "done", 1.0
+                        job.message = job.message if job.message.endswith("完了") else "完了"
+                finally:
+                    job.finished = time.time()
             finally:
-                job.finished = time.time()
+                if cleanup is not None:
+                    try:
+                        cleanup()
+                    except OSError:
+                        pass
 
         if self.inline:
             task()

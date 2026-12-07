@@ -111,6 +111,24 @@ input:focus, select:focus, textarea:focus, button:focus-visible { outline: 2px s
 .dz-main { font-weight: 600; }
 .dz-sub { font-size: .82rem; color: var(--muted); }
 .dz-file { margin-top: .4rem; font-weight: 600; color: var(--primary); word-break: break-all; }
+.note.warn { background: var(--warn-bg); border: 1px solid var(--warn-line); color: var(--text); }
+
+/* playback capture */
+.yt-box { position: relative; width: 100%; max-width: 640px; aspect-ratio: 16 / 9; background: #000; border-radius: 8px;
+  overflow: hidden; margin-bottom: .75rem; }
+.yt-box iframe, .yt-box #cap-player { position: absolute; inset: 0; width: 100%; height: 100%; border: 0; }
+.cap-steps { margin: .25rem 0 .75rem; padding-left: 1.4rem; font-size: .9rem; }
+.cap-steps li { margin-bottom: .2rem; }
+.capture-live { border: 1px solid var(--line); border-radius: var(--radius); padding: .8rem 1rem; margin: .75rem 0; }
+.cap-status { display: flex; align-items: center; gap: .55rem; }
+.cap-time { margin-left: auto; font-variant-numeric: tabular-nums; color: var(--muted); }
+.rec-dot { width: .75rem; height: .75rem; border-radius: 50%; background: var(--muted); flex: none; }
+.rec-dot.on { background: var(--danger); animation: rec-blink 1.2s ease-in-out infinite; }
+@keyframes rec-blink { 50% { opacity: .35; } }
+.meter { height: 8px; background: var(--bg); border-radius: 999px; overflow: hidden; margin: .6rem 0 .3rem; }
+.meter-fill { height: 100%; width: 0; background: var(--ok); transition: width .15s linear; }
+.capture-live .actions { margin-top: .4rem; }
+.source-line { margin: -.4rem 0 .75rem; }
 details.advanced { margin-top: 1rem; }
 details.advanced summary { cursor: pointer; color: var(--muted); font-size: .9rem; margin-bottom: .75rem; }
 

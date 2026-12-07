@@ -427,6 +427,34 @@ def song_to_midi(song, path: Path, key_sig: str | None = "C") -> Path:
     return path
 
 
+class TestTrimSilence:
+    """Playback captures start before the music and end after it: the silence is dropped."""
+
+    def test_trim(self):
+        sr = 22050
+        tone = (0.3 * np.sin(2 * np.pi * 440 * np.arange(sr * 2) / sr)).astype(np.float32)
+        quiet = np.concatenate([tone, 0.01 * tone, tone])  # -30 dB in the middle is music, not silence
+        padded = np.concatenate([np.zeros(sr * 3, np.float32), quiet, np.zeros(sr * 4, np.float32)])
+        out = pl.trim_silence(Audio(np.stack([padded, padded]), sr))
+        assert out.channels == 2
+        assert out.duration == pytest.approx(6.0 + 0.1 + 0.5, abs=0.03)
+        audio = Audio(quiet, sr)
+        assert pl.trim_silence(audio) is audio  # nothing to trim
+        silent = Audio(np.zeros(sr, np.float32), sr)
+        assert pl.trim_silence(silent) is silent
+
+    def test_capture_with_silence(self, make_song):
+        song = make_song(**SCENARIOS["pop"])
+        pad = lambda sec: np.zeros(int(sec * song.sr), np.float32)  # noqa: E731
+        captured = Audio(np.concatenate([pad(3.0), song.mix, pad(10.0)]), song.sr)
+        res = analyze_audio(captured, AnalysisOptions(separation="builtin", trim_silence=True))
+        song_seconds = song.mix.shape[-1] / song.sr
+        assert song_seconds - 1.0 < res.duration < song_seconds + 0.7
+        assert tempo_match(res.tempo, 100, tol=0.04) and res.key.name == "C major"
+        assert res.grid.measure_count in (len(song.downbeat_times), len(song.downbeat_times) + 1)
+        assert AnalysisOptions.from_dict(AnalysisOptions(trim_silence=True).to_dict()).trim_silence is True
+
+
 class TestAnalyzeEntryPoint:
     def test_wav_file(self, make_song, tmp_path):
         song = make_song(**SCENARIOS["minor_nodrums"])

@@ -26,6 +26,7 @@
     <div class="tabs" role="tablist">
       <button type="button" role="tab" class="tab active" data-tab="file" aria-selected="true">ファイル</button>
       <button type="button" role="tab" class="tab" data-tab="url" aria-selected="false">URL</button>
+      <button type="button" role="tab" class="tab" data-tab="capture" aria-selected="false">再生中の音</button>
     </div>
     <div class="tab-panel" data-panel="file">
       <label class="dropzone" id="dropzone">
@@ -44,7 +45,39 @@
       <p class="note">
         権利を持っている音源、または利用が許可された音源だけを解析してください。動画サイトからのダウンロードは、
         サイトの利用規約で制限されている場合があります。ダウンロードには yt-dlp が必要です。
+        YouTube は「再生中の音」タブで、再生した音を取り込んで解析できます。
       </p>
+    </div>
+    <div class="tab-panel hidden" data-panel="capture">
+      <p class="hint">YouTube などで<strong>再生している音</strong>を、ブラウザのタブ共有で取り込んで解析します。
+        音源ファイルはダウンロードしません。取り込んだ音は解析が終わると削除され、保存やダウンロードはできません。</p>
+      <div id="cap-yt">
+        <label class="field">
+          <span>YouTube の URL（この画面で再生して取り込む場合）</span>
+          <input type="url" id="cap-url" placeholder="https://www.youtube.com/watch?v=..." autocomplete="off" spellcheck="false">
+        </label>
+        <div class="yt-box hidden" id="cap-player-box"><div id="cap-player"></div></div>
+        <p class="note warn hidden" id="cap-yt-msg" role="status"></p>
+      </div>
+      <label class="field"><span>曲名（任意。楽譜のタイトルになります）</span>
+        <input id="cap-title" maxlength="200" autocomplete="off"></label>
+      <ol class="cap-steps" id="cap-steps"></ol>
+      <div class="capture-live hidden" id="cap-live">
+        <div class="cap-status">
+          <span class="rec-dot" id="cap-dot" aria-hidden="true"></span>
+          <strong id="cap-status" role="status">取り込み中</strong>
+          <span class="cap-time" id="cap-time">0:00</span>
+        </div>
+        <div class="meter" title="取り込んでいる音の大きさ"><div class="meter-fill" id="cap-meter"></div></div>
+        <p class="hint" id="cap-hint" aria-live="polite"></p>
+        <div class="actions">
+          <button type="button" class="ghost" id="btn-cap-abort">やめる</button>
+          <button type="button" class="primary" id="btn-cap-stop">停止して解析</button>
+        </div>
+      </div>
+      <p class="note warn hidden" id="cap-unsupported"></p>
+      <p class="note">権利を持っている音源、または利用が許可された音源だけを解析してください。再生中の音を取り込むことも、
+        サイトの利用規約で制限されている場合があります。作成した楽譜の利用は、原曲の著作権に注意してください。</p>
     </div>
 
     <details class="advanced" id="analysis-options">

@@ -75,6 +75,7 @@ class AnalysisOptions:
     max_duration: float = 20 * 60.0
     offset: float = 0.0  # analyse an excerpt: start (s)
     duration: float | None = None  # ... and length (s)
+    trim_silence: bool = False  # drop silence before the music starts and after it ends (playback captures)
     quantize: QuantizeParams = field(default_factory=QuantizeParams)
     keep_stems: bool = False  # keep separated stem audio on the result (not serialised)
 
@@ -277,6 +278,27 @@ def _rms_db(y: np.ndarray) -> float:
     return float(20 * np.log10(np.sqrt(np.mean(np.square(y, dtype=np.float64))) + 1e-12))
 
 
+def trim_silence(audio: Audio, floor_db: float = -50.0, before: float = 0.1, after: float = 0.5) -> Audio:
+    """Drop the silence before the music starts and after it ends.
+
+    A frame (20 ms) counts as sound when it is within ``floor_db`` of the loudest frame; ``before`` /
+    ``after`` seconds are kept around the sound so that the first onset and the last decay survive.
+    """
+    hop = max(1, int(audio.sr * 0.02))
+    n = audio.n_samples // hop
+    if n < 2:
+        return audio
+    mono = audio.samples.mean(axis=0)[: n * hop].astype(np.float64)
+    rms = np.sqrt(np.mean(mono.reshape(n, hop) ** 2, axis=1))
+    peak = float(rms.max())
+    if peak <= 0:
+        return audio
+    loud = np.flatnonzero(rms > peak * 10 ** (floor_db / 20))
+    a = max(0, int(loud[0]) * hop - int(before * audio.sr))
+    b = min(audio.n_samples, (int(loud[-1]) + 1) * hop + int(after * audio.sr))
+    return audio if (a, b) == (0, audio.n_samples) else Audio(audio.samples[:, a:b], audio.sr)
+
+
 def _in_range(notes: list[NoteEvent], lo: int, hi: int) -> list[NoteEvent]:
     return [n for n in notes if lo <= n.pitch <= hi]
 
@@ -305,6 +327,8 @@ def analyze_audio(audio: Audio, options: AnalysisOptions | None = None, progress
         a = int(round(opts.offset * audio.sr))
         b = audio.n_samples if not opts.duration else min(audio.n_samples, a + int(round(opts.duration * audio.sr)))
         audio = Audio(audio.samples[:, a:b], audio.sr)
+    if opts.trim_silence:
+        audio = trim_silence(audio)
     if audio.duration < 2.0:
         raise AnalysisError("音声が短すぎます（2秒以上必要です）")
     if audio.peak() < 1e-4:

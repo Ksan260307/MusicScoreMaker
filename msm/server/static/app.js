@@ -190,6 +190,7 @@ async function init() {
 
 function route() {
   const m = location.hash.match(/^#\/job\/([0-9a-f]{12})$/);
+  if (m && cap.active) abortCapture("別の画面を開いたため、取り込みをやめました。");
   if (m) openJob(m[1]);
   else showHome();
 }
@@ -231,8 +232,10 @@ function setupInput() {
       }
       for (const p of $$(".tab-panel")) show(p, p.dataset.panel === tab.dataset.tab);
       $("#input-error").textContent = "";
+      $("#btn-analyze").textContent = tab.dataset.tab === "capture" ? "取り込みを開始" : "解析を開始";
     });
   }
+  setupCapture();
   $("#opt-separation").addEventListener("change", updateDemucsNote);
   updateDemucsNote();
   $("#btn-analyze").addEventListener("click", startAnalysis);
@@ -288,6 +291,7 @@ function analysisOptions() {
 async function startAnalysis() {
   const err = $("#input-error");
   err.textContent = "";
+  if (activeTab() === "capture") { await startCapture(); return; }
   const options = analysisOptions();
   const form = new FormData();
   let label;
@@ -311,6 +315,12 @@ async function startAnalysis() {
     label = url;
   }
   form.append("options", JSON.stringify(options));
+  await submitForm(form, label);
+}
+
+/** Upload a new job (file, URL or capture) and open it. */
+async function submitForm(form, label) {
+  const err = $("#input-error");
   $("#btn-analyze").disabled = true;
   showUploadProgress(label);
   try {
@@ -358,6 +368,408 @@ function showUploadProgress(label) {
   show("#prog-error", false);
   show("#prog-actions", false);
   show("#btn-cancel");
+}
+
+// ---------------------------------------------------------------------------- playback capture
+// The browser records what a tab plays (getDisplayMedia, with the user's choice of tab) and uploads it for
+// analysis. YouTube videos play in YouTube's own embedded player in this page; nothing is downloaded.
+const YT_STATE = { ENDED: 0, PLAYING: 1, PAUSED: 2, BUFFERING: 3 };
+const MIN_CAPTURE_SECONDS = 5;
+const cap = {
+  ytId: null, player: null, ytReady: false, ytFailed: false, apiPromise: null, autoTitle: "",
+  active: false, finishing: false, embed: false, options: null, stream: null, rec: null, chunks: [], mime: "",
+  ctx: null, analyser: null, buf: null, timer: null, recording: false, recMs: 0, recSince: 0, startedAt: 0,
+  heardAt: 0, quietSince: 0, metered: false,
+};
+
+/** The 11-character video ID of a YouTube URL (watch, youtu.be, shorts, live, embed, music), or null. */
+function youtubeId(text) {
+  let u;
+  try { u = new URL(String(text).trim()); } catch (e) { return null; }
+  if (u.protocol !== "https:" && u.protocol !== "http:") return null;
+  const host = u.hostname.toLowerCase().replace(/^(www|m|music)\./, "");
+  let id = null;
+  if (host === "youtu.be") id = u.pathname.split("/")[1];
+  else if (host === "youtube.com" || host === "youtube-nocookie.com") {
+    if (u.pathname === "/watch") id = u.searchParams.get("v");
+    else {
+      const m = u.pathname.match(/^\/(?:embed|shorts|live|v)\/([^/]+)/);
+      if (m) id = m[1];
+    }
+  }
+  return id && /^[A-Za-z0-9_-]{11}$/.test(id) ? id : null;
+}
+
+/** Why this browser cannot capture (empty when it can). */
+function captureSupport() {
+  if (!window.isSecureContext) {
+    return "この機能は、ブラウザの制限により http://127.0.0.1 または http://localhost で開いたときだけ使えます。";
+  }
+  if (!navigator.mediaDevices || !navigator.mediaDevices.getDisplayMedia || !window.MediaRecorder) {
+    return "このブラウザは再生中の音の取り込みに対応していません。パソコンの Chrome か Edge で開いてください。";
+  }
+  return "";
+}
+
+function setupCapture() {
+  const c = state.info.capture || {};
+  show("#cap-yt", !!c.youtube);
+  const url = $("#cap-url");
+  let timer = null;
+  url.addEventListener("input", () => { clearTimeout(timer); timer = setTimeout(onCaptureUrl, 500); });
+  url.addEventListener("change", onCaptureUrl);
+  url.addEventListener("keydown", (e) => { if (e.key === "Enter") { e.preventDefault(); onCaptureUrl(); } });
+  $("#btn-cap-stop").addEventListener("click", () => finishCapture("stopped"));
+  $("#btn-cap-abort").addEventListener("click", () => abortCapture(""));
+  const msg = captureSupport();
+  $("#cap-unsupported").textContent = msg;
+  show("#cap-unsupported", !!msg);
+  window.addEventListener("beforeunload", (e) => { if (cap.active) { e.preventDefault(); e.returnValue = ""; } });
+  renderCaptureSteps();
+}
+
+function renderCaptureSteps() {
+  const steps = cap.ytId ? [
+    "「取り込みを開始」を押すと共有の確認が出ます。「このタブ」を共有し、「タブの音声も共有する」がオンになっていることを確かめてください。",
+    "動画が最初から再生され、再生している間の音だけを取り込みます（一時停止・読み込み中は止まります）。",
+    "動画が終わると自動で解析を始めます。途中までにするときは「停止して解析」を押してください。",
+  ] : [
+    (state.info.capture || {}).youtube
+      ? "YouTube の URL を上に入れると、この画面で再生して取り込めます。別のタブで再生する場合は、そのタブで曲を開いておきます。"
+      : "解析したい曲を別のタブで開いておきます。",
+    "「取り込みを開始」を押し、共有するタブとしてその曲のタブを選び、「タブの音声も共有する」をオンにして共有します。",
+    "曲を最初から再生し、終わったら「停止して解析」を押します。",
+  ];
+  fill($("#cap-steps"), steps.map((s) => h("li", {}, s)));
+}
+
+function setYtMessage(text, link) {
+  const el = $("#cap-yt-msg");
+  fill(el, text, link ? [" ", link] : null);
+  show(el, !!text);
+}
+
+function onCaptureUrl() {
+  if (cap.active) return;
+  const text = $("#cap-url").value.trim();
+  const id = text ? youtubeId(text) : null;
+  setYtMessage(text && !id ? "YouTube の動画の URL を入力してください（例: https://www.youtube.com/watch?v=…）。" : "");
+  if (id === cap.ytId) return;
+  unloadPlayer();
+  cap.ytId = id;
+  if (id) loadPlayer(id);
+  renderCaptureSteps();
+}
+
+function loadYouTubeApi() {
+  if (window.YT && window.YT.Player) return Promise.resolve(window.YT);
+  if (cap.apiPromise) return cap.apiPromise;
+  cap.apiPromise = new Promise((resolve, reject) => {
+    const previous = window.onYouTubeIframeAPIReady;
+    window.onYouTubeIframeAPIReady = () => {
+      if (typeof previous === "function") previous();
+      resolve(window.YT);
+    };
+    const s = document.createElement("script");
+    s.src = state.info.capture.youtube_api;
+    s.async = true;
+    s.onerror = () => {
+      cap.apiPromise = null;
+      s.remove();
+      reject(new Error("YouTube のプレーヤーを読み込めませんでした。インターネットに接続されているか確認してください。"));
+    };
+    document.head.append(s);
+  });
+  return cap.apiPromise;
+}
+
+async function loadPlayer(id) {
+  const c = state.info.capture;
+  const params = new URLSearchParams({ enablejsapi: "1", playsinline: "1", rel: "0", origin: location.origin });
+  // YouTube's player needs to know which page embeds it: send the origin (this page itself sends no referrer)
+  const frame = h("iframe", {
+    src: `${c.youtube_embed}/embed/${id}?${params}`, title: "YouTube 動画プレーヤー",
+    allow: "autoplay; encrypted-media; picture-in-picture; fullscreen", allowfullscreen: true,
+    referrerpolicy: "strict-origin-when-cross-origin",
+  });
+  fill($("#cap-player"), frame);
+  show("#cap-player-box");
+  Object.assign(cap, { ytReady: false, ytFailed: false });
+  try {
+    const YT = await loadYouTubeApi();
+    if (cap.ytId !== id) return;
+    cap.player = new YT.Player(frame, {
+      events: {
+        onReady: () => { if (cap.ytId === id) { cap.ytReady = true; refreshYtTitle(); } },
+        onStateChange: (e) => { if (cap.ytId === id) onPlayerState(e.data); },
+        onError: (e) => { if (cap.ytId === id) onPlayerError(e.data); },
+      },
+    });
+  } catch (e) {
+    if (cap.ytId === id) setYtMessage(e.message);
+  }
+}
+
+function unloadPlayer() {
+  if (cap.player && typeof cap.player.destroy === "function") {
+    try { cap.player.destroy(); } catch (e) { /* already gone */ }
+  }
+  fill($("#cap-player"));
+  show("#cap-player-box", false);
+  Object.assign(cap, { player: null, ytReady: false, ytFailed: false });
+}
+
+function refreshYtTitle() {
+  let title = "";
+  try { title = (cap.player.getVideoData() || {}).title || ""; } catch (e) { return; }
+  const input = $("#cap-title");
+  if (title && (!input.value.trim() || input.value === cap.autoTitle)) {
+    input.value = title;
+    cap.autoTitle = title;
+  }
+}
+
+function onPlayerError(code) {
+  cap.ytFailed = true;
+  const watch = h("a", { href: `https://www.youtube.com/watch?v=${cap.ytId}`, target: "_blank", rel: "noopener noreferrer" },
+    "YouTube で開く");
+  const messages = {
+    2: "URL の動画 ID が正しくありません。",
+    5: "この動画はこの画面のプレーヤーでは再生できません。",
+    100: "動画が見つかりません（削除されたか、非公開です）。",
+  };
+  const text = messages[code] || "この動画は、ほかのサイトでの再生（埋め込み）が許可されていません。"
+    + "YouTube で開いて再生し、URL 欄を空にしてから「取り込みを開始」でそのタブを選んでください。";
+  setYtMessage(text, code === 2 || code === 100 ? null : watch);
+  if (cap.active && cap.embed) abortCapture("動画を再生できなかったため、取り込みをやめました。");
+}
+
+function onPlayerState(s) {
+  refreshYtTitle();
+  if (!cap.active || !cap.embed) return;
+  if (s === YT_STATE.PLAYING) recStart();
+  else if (s === YT_STATE.PAUSED) recPause("一時停止中（再生を再開すると続きから取り込みます）");
+  else if (s === YT_STATE.BUFFERING) recPause("読み込み中…");
+  else if (s === YT_STATE.ENDED) finishCapture("ended");
+}
+
+function displayMediaOptions(embed) {
+  return {
+    video: { displaySurface: "browser", frameRate: 1 },  // the browser requires video; only the sound is used
+    audio: { echoCancellation: false, noiseSuppression: false, autoGainControl: false, suppressLocalAudioPlayback: false },
+    preferCurrentTab: embed,
+    selfBrowserSurface: embed ? "include" : "exclude",
+    surfaceSwitching: "exclude",
+    systemAudio: "include",
+  };
+}
+
+async function startCapture() {
+  const err = $("#input-error");
+  const unsupported = captureSupport();
+  if (unsupported) { err.textContent = unsupported; return; }
+  if (cap.active) return;
+  const embed = !!cap.ytId;
+  if (embed && (!cap.ytReady || cap.ytFailed)) {
+    err.textContent = cap.ytFailed ? "この動画はこの画面で再生できません（上の案内を見てください）。"
+      : "YouTube のプレーヤーを準備しています。表示されてからもう一度押してください。";
+    return;
+  }
+  const options = analysisOptions();
+  if (!(await confirmDemucs(options))) return;
+  let stream;
+  try {
+    stream = await navigator.mediaDevices.getDisplayMedia(displayMediaOptions(embed));
+  } catch (e) {
+    err.textContent = e && e.name === "NotAllowedError" ? "共有がキャンセルされたため、取り込みを開始しませんでした。"
+      : `取り込みを開始できませんでした（${(e && e.message) || e}）。`;
+    return;
+  }
+  if (!stream.getAudioTracks().length) {
+    for (const t of stream.getTracks()) t.stop();
+    err.textContent = "音声が共有されていません。もう一度「取り込みを開始」を押し、共有するタブを選んで"
+      + "「タブの音声も共有する」をオンにしてください（ウィンドウ単位の共有では音声を取り込めません。"
+      + "Firefox と Safari はタブの音声の取り込みに対応していません）。";
+    return;
+  }
+  beginCapture(stream, { embed, options });
+}
+
+/** Record ``stream`` (its audio). Split from startCapture so any MediaStream can be used. */
+function beginCapture(stream, { embed = false, options = analysisOptions() } = {}) {
+  for (const t of stream.getVideoTracks()) t.stop();
+  const tracks = stream.getAudioTracks();
+  const audio = new MediaStream(tracks);
+  const mime = ["audio/webm;codecs=opus", "audio/webm", "audio/ogg;codecs=opus", "audio/mp4"]
+    .find((m) => MediaRecorder.isTypeSupported(m)) || "";
+  const rec = new MediaRecorder(audio, mime ? { mimeType: mime, audioBitsPerSecond: 192000 } : {});
+  Object.assign(cap, {
+    active: true, finishing: false, embed, options, stream, rec, chunks: [], mime: rec.mimeType || mime,
+    recording: false, recMs: 0, recSince: 0, startedAt: performance.now(), heardAt: 0, quietSince: 0, metered: false,
+  });
+  rec.ondataavailable = (e) => { if (e.data && e.data.size) cap.chunks.push(e.data); };
+  for (const t of tracks) t.addEventListener("ended", () => finishCapture("share-ended"));
+  try {  // level meter (not connected to the speakers)
+    cap.ctx = new AudioContext();
+    cap.analyser = cap.ctx.createAnalyser();
+    cap.analyser.fftSize = 2048;
+    cap.ctx.createMediaStreamSource(audio).connect(cap.analyser);
+    cap.buf = new Float32Array(cap.analyser.fftSize);
+    cap.ctx.resume().catch(() => {});
+    cap.metered = true;
+  } catch (e) {
+    cap.ctx = null;
+    cap.analyser = null;
+  }
+  showCaptureLive(true);
+  if (embed) {
+    setCaptureStatus("YouTube の再生を待っています…", false);
+    try {
+      cap.player.seekTo(0, true);
+      cap.player.playVideo();
+    } catch (e) { /* the user can press play */ }
+  } else {
+    recStart();
+  }
+  cap.timer = setInterval(captureTick, 200);
+}
+
+function setCaptureStatus(text, on) {
+  $("#cap-status").textContent = text;
+  $("#cap-dot").classList.toggle("on", on);
+}
+
+function recStart() {
+  if (!cap.active || cap.finishing) return;
+  if (cap.rec.state === "inactive") cap.rec.start(1000);
+  else if (cap.rec.state === "paused") cap.rec.resume();
+  else return;
+  cap.recording = true;
+  cap.recSince = performance.now();
+  setCaptureStatus("取り込み中", true);
+}
+
+function recPause(label) {
+  if (!cap.active || !cap.rec || cap.rec.state !== "recording") return;
+  cap.rec.pause();
+  cap.recMs += performance.now() - cap.recSince;
+  cap.recording = false;
+  setCaptureStatus(label, false);
+}
+
+const recordedSeconds = () => (cap.recMs + (cap.recording ? performance.now() - cap.recSince : 0)) / 1000;
+
+function captureTick() {
+  if (!cap.active) return;
+  const now = performance.now();
+  const limit = (state.info.capture || {}).max_seconds || 900;
+  const sec = recordedSeconds();
+  $("#cap-time").textContent = `${fmtTime(sec)}（最長 ${Math.round(limit / 60)} 分）`;
+  let level = 0;
+  if (cap.analyser) {
+    cap.analyser.getFloatTimeDomainData(cap.buf);
+    let sum = 0;
+    for (const v of cap.buf) sum += v * v;
+    const rms = Math.sqrt(sum / cap.buf.length);
+    level = Math.min(1, Math.max(0, (20 * Math.log10(rms + 1e-9) + 60) / 60));
+    if (rms > 0.003) { cap.heardAt = now; cap.quietSince = 0; } else if (!cap.quietSince) cap.quietSince = now;
+  }
+  $("#cap-meter").style.width = `${Math.round(level * 100)}%`;
+  let hint = "";
+  if (cap.metered && cap.recording && !cap.heardAt && sec > 6) {
+    hint = "音が届いていません。曲が再生されているか、共有で「タブの音声も共有する」をオンにしたかを確認してください。";
+  } else if (cap.embed && !cap.recording && sec === 0 && now - cap.startedAt > 8000) {
+    hint = "再生が始まらない場合は、動画の再生ボタンを押してください。";
+  } else if (!cap.embed && cap.heardAt && cap.quietSince && now - cap.quietSince > 8000) {
+    hint = "音が止まっています。曲が終わったら「停止して解析」を押してください。";
+  }
+  $("#cap-hint").textContent = hint;
+  if (sec >= limit) finishCapture("limit");
+}
+
+function stopRecorder() {
+  return new Promise((resolve) => {
+    const rec = cap.rec;
+    const blob = () => (cap.chunks.length ? new Blob(cap.chunks, { type: cap.mime || "audio/webm" }) : null);
+    if (!rec || rec.state === "inactive") { resolve(blob()); return; }
+    rec.onstop = () => resolve(blob());
+    try { rec.stop(); } catch (e) { resolve(blob()); }
+  });
+}
+
+function releaseCapture() {
+  clearInterval(cap.timer);
+  if (cap.stream) for (const t of cap.stream.getTracks()) t.stop();
+  if (cap.ctx) cap.ctx.close().catch(() => {});
+  Object.assign(cap, { active: false, finishing: false, stream: null, rec: null, chunks: [], ctx: null, analyser: null,
+    buf: null, timer: null, recording: false });
+  showCaptureLive(false);
+}
+
+function showCaptureLive(on) {
+  show("#cap-live", on);
+  show("#btn-analyze", !on);
+  $("#cap-url").disabled = on;
+  for (const t of $$(".tab")) t.disabled = on;
+  if (on) {
+    $("#cap-meter").style.width = "0%";
+    $("#cap-hint").textContent = "";
+    $("#cap-time").textContent = "0:00";
+    $("#input-error").textContent = "";
+  }
+}
+
+async function finishCapture(reason) {
+  if (!cap.active || cap.finishing) return;
+  cap.finishing = true;
+  if (cap.recording) { cap.recMs += performance.now() - cap.recSince; cap.recording = false; }
+  if (cap.embed && cap.player && reason !== "ended") {
+    try { cap.player.pauseVideo(); } catch (e) { /* ignore */ }
+  }
+  const seconds = cap.recMs / 1000;
+  const silent = cap.metered && !cap.heardAt;
+  const { options, embed } = cap;
+  const blob = await stopRecorder();
+  releaseCapture();
+  const err = $("#input-error");
+  if (!blob || seconds < MIN_CAPTURE_SECONDS) {
+    err.textContent = `取り込んだ音が短すぎます（${MIN_CAPTURE_SECONDS} 秒以上必要です）。`;
+    return;
+  }
+  if (silent) {
+    err.textContent = "音が取り込まれていませんでした（無音）。共有するときに「タブの音声も共有する」をオンにしてください。";
+    return;
+  }
+  if (blob.size > state.info.max_upload_mb * 1024 * 1024) {
+    err.textContent = `取り込んだ音が大きすぎます（上限 ${state.info.max_upload_mb} MB）。`;
+    return;
+  }
+  if (reason === "limit") toast("最長の長さに達したため、ここまでの音を解析します。");
+  else if (reason === "share-ended") toast("共有が停止されたため、ここまでの音を解析します。");
+  const ext = /mp4/.test(blob.type) ? ".m4a" : /ogg/.test(blob.type) ? ".ogg" : ".webm";
+  const title = $("#cap-title").value.trim();
+  const form = new FormData();
+  form.append("origin", "capture");
+  form.append("file", blob, `capture${ext}`);
+  form.append("options", JSON.stringify(options));
+  if (title) form.append("title", title);
+  if (embed && cap.ytId) form.append("youtube_id", cap.ytId);
+  await submitForm(form, title || "再生中の音");
+}
+
+function abortCapture(message) {
+  if (!cap.active) return;
+  cap.finishing = true;
+  if (cap.rec && cap.rec.state !== "inactive") {
+    cap.rec.ondataavailable = null;
+    cap.rec.onstop = null;
+    try { cap.rec.stop(); } catch (e) { /* ignore */ }
+  }
+  if (cap.embed && cap.player) {
+    try { cap.player.pauseVideo(); } catch (e) { /* ignore */ }
+  }
+  releaseCapture();
+  $("#input-error").textContent = message || "";
 }
 
 // ---------------------------------------------------------------------------- jobs
@@ -491,6 +903,14 @@ function renderAnalysis(job) {
     a.separation ? stat("音源分離", a.separation) : null);
   const warnings = a.warnings.length ? h("ul", { class: "warnings" }, a.warnings.map((w) => h("li", {}, w))) : null;
 
+  // where the audio came from (links only to http(s): a reopened JSON file may say anything)
+  const src = a.source || {};
+  const origin = { capture: src.url ? "YouTube の再生音（取り込み）" : "再生中の音（取り込み）", url: "URL" }[src.type];
+  const link = typeof src.url === "string" && /^https?:\/\//i.test(src.url)
+    ? h("a", { href: src.url, target: "_blank", rel: "noopener noreferrer" }, src.title || src.url) : null;
+  const sourceLine = origin && !isArr ? h("p", { class: "hint source-line" }, `音源: ${origin}`, link ? ["・", link] : null)
+    : null;
+
   // chords
   let chords = null;
   if (a.has_chords) {
@@ -520,7 +940,7 @@ function renderAnalysis(job) {
   const table = h("div", { class: "table-wrap" }, h("table", {},
     h("thead", {}, h("tr", {}, ["トラック", "種類", "音数", "音域", "平均同時発音数", "採譜エンジン"].map((x) => h("th", {}, x)))),
     h("tbody", {}, rows)));
-  fill(sec, head, stats, warnings, chords, h("h3", {}, "トラック"), table);
+  fill(sec, head, sourceLine, stats, warnings, chords, h("h3", {}, "トラック"), table);
   show(sec);
 }
 

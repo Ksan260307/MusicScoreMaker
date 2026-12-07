@@ -84,7 +84,8 @@ def test_index_page_with_preview(client):
     assert re.search(r'href="/static/style\.css\?v=[0-9a-f]{12}"', r.text)
     assert "opensheetmusicdisplay@3.0.0" in r.text and 'integrity="sha256-' in r.text
     csp = r.headers["content-security-policy"]
-    assert "script-src 'self' https://cdn.jsdelivr.net;" in csp and "frame-ancestors 'none'" in csp
+    assert "script-src 'self' https://cdn.jsdelivr.net https://www.youtube.com;" in csp and "frame-ancestors 'none'" in csp
+    assert "frame-src https://www.youtube-nocookie.com;" in csp  # only YouTube's privacy-enhanced player
     assert r.headers["x-content-type-options"] == "nosniff"
     assert r.headers["x-frame-options"] == "DENY"
     assert r.headers["referrer-policy"] == "no-referrer"
@@ -94,8 +95,16 @@ def test_index_page_without_preview(tmp_path):
     with make_client(tmp_path, osmd_url="") as c:
         r = c.get("/")
         assert "opensheetmusicdisplay" not in r.text and "<!--OSMD-->" not in r.text
-        assert "script-src 'self';" in r.headers["content-security-policy"]
+        assert "script-src 'self' https://www.youtube.com;" in r.headers["content-security-policy"]
         assert c.get("/api/info").json()["preview"] is False
+
+
+def test_index_page_without_youtube(tmp_path):
+    with make_client(tmp_path, youtube=False) as c:
+        csp = c.get("/").headers["content-security-policy"]
+        assert "youtube" not in csp and "frame-src 'none';" in csp
+        assert c.get("/api/info").json()["capture"] == {"max_seconds": 900, "youtube": False, "youtube_api": None,
+                                                        "youtube_embed": None}
 
 
 def test_static_assets(client):
@@ -304,6 +313,112 @@ def test_analysis_errors_are_reported(tmp_path, midi):
             assert job["status"] == "error" and needle in job["error"] and "analysis" not in job
             assert c.post(f"/api/jobs/{jid}/scores", json={"parts": []}, headers=H).status_code == 409
             assert c.get(f"/api/jobs/{jid}/analysis.json").status_code == 409
+
+
+# ----------------------------------------------------------------------------- playback capture
+CAPTURED = b"\x1aE\xdf\xa3 recorded in the browser"
+
+
+def capture_upload(c, name="capture.webm", data=CAPTURED, **fields):
+    return c.post("/api/jobs", files={"file": (name, data, "audio/webm")}, data={"origin": "capture", **fields},
+                  headers=H)
+
+
+def job_files(tmp_path, jid) -> set[str]:
+    return {p.name for p in (tmp_path / "data" / jid).iterdir()}
+
+
+def test_capture_info(client):
+    assert client.get("/api/info").json()["capture"] == {
+        "max_seconds": 900, "youtube": True, "youtube_api": "https://www.youtube.com/iframe_api",
+        "youtube_embed": "https://www.youtube-nocookie.com"}
+
+
+def test_playback_capture(tmp_path, midi):
+    seen = []
+    result = analyze(midi)
+
+    def fake_analyze(source, opts, progress, work_dir=None):
+        p = Path(source)
+        seen.append((p.name, p.read_bytes(), opts.separation, opts.trim_silence))
+        progress("解析中", 0.5)
+        return result
+
+    with make_client(tmp_path, analyze_fn=fake_analyze) as c:
+        r = capture_upload(c, title="  My\tSong\x00  ", youtube_id="abcDEF12345",
+                           options=json.dumps({"separation": "builtin"}))
+        assert r.status_code == 200, r.text
+        jid = r.json()["id"]
+        job = c.get(f"/api/jobs/{jid}").json()
+        assert seen == [("capture.webm", CAPTURED, "builtin", True)]  # silence around the song is trimmed
+        assert job["status"] == "done" and job["title"] == "My Song"
+        assert job["analysis"]["source"] == {"type": "capture", "name": "My Song", "title": "My Song",
+                                             "url": "https://www.youtube.com/watch?v=abcDEF12345"}
+        # the recording is only kept while it is analysed
+        assert job_files(tmp_path, jid) == {MARKER}
+        saved = c.get(f"/api/jobs/{jid}/analysis.json").json()
+        assert saved["source"]["type"] == "capture"
+        assert build(c, job).status_code == 200
+
+        # another tab (no YouTube video, no title)
+        r = capture_upload(c, name="capture.m4a")
+        job = c.get(f"/api/jobs/{r.json()['id']}").json()
+        assert job["title"] == "再生中の音"
+        assert job["analysis"]["source"] == {"type": "capture", "name": "再生中の音"}
+
+
+def test_capture_is_deleted_when_analysis_fails(tmp_path):
+    def broken(source, opts, progress, work_dir=None):
+        assert Path(source).exists()
+        raise AnalysisError("音が短すぎます")
+
+    with make_client(tmp_path, analyze_fn=broken) as c:
+        jid = capture_upload(c).json()["id"]
+        job = c.get(f"/api/jobs/{jid}").json()
+        assert job["status"] == "error" and "音が短すぎます" in job["error"]
+        assert job_files(tmp_path, jid) == {MARKER}
+
+
+@pytest.mark.parametrize("fields, needle", [
+    ({"origin": "stream"}, "origin"),
+    ({"name": "capture.mp3"}, "形式に対応していません"),
+    ({"name": "capture"}, "（拡張子なし）"),
+    ({"youtube_id": "../../etc/x"}, "動画 ID"),
+    ({"youtube_id": "abcDEF1234"}, "動画 ID"),
+])
+def test_capture_validation(client, tmp_path, fields, needle):
+    r = capture_upload(client, **fields)
+    assert r.status_code == 400 and needle in r.json()["detail"], r.text
+    assert not list((tmp_path / "data").glob("*/capture*"))
+
+
+def test_capture_needs_a_recording(client):
+    r = client.post("/api/jobs", data={"origin": "capture", "url": "https://example.com/a"}, headers=H)
+    assert r.status_code == 400 and "取り込んだ音声がありません" in r.json()["detail"]
+    r = client.post("/api/jobs", files={"file": ("capture.webm", CAPTURED, "audio/webm")},
+                    data={"origin": "capture", "url": "https://example.com/a"}, headers=H)
+    assert r.status_code == 400 and "どちらか一方" in r.json()["detail"]
+
+
+def test_capture_size_limit(tmp_path):
+    with make_client(tmp_path, max_upload_mb=1) as c:
+        r = capture_upload(c, data=b"\0" * (1024 * 1024 + 1))
+        assert r.status_code == 413
+        assert c.get("/api/jobs").json() == []
+
+
+def test_run_cleanup_always_runs(tmp_path):
+    m = JobManager(tmp_path / "jobs", inline=True)
+    log = []
+    cancelled = m.new_job("analysis", "a")
+    m.cancel(cancelled.id)
+    m.run(cancelled, lambda j: log.append("work"), cleanup=lambda: log.append("cleanup a"))
+    failing = m.new_job("analysis", "b")
+    m.run(failing, lambda j: (_ for _ in ()).throw(ValueError("bad")), (ValueError,), cleanup=lambda: log.append("cleanup b"))
+    ok = m.new_job("analysis", "c")
+    m.run(ok, lambda j: log.append("work c"), cleanup=lambda: log.append("cleanup c"))
+    assert log == ["cleanup a", "cleanup b", "work c", "cleanup c"]
+    assert (cancelled.status, failing.status, ok.status) == ("cancelled", "error", "done")
 
 
 def test_unknown_job(client):
@@ -594,6 +709,7 @@ def test_cli_serve(monkeypatch, tmp_path, capsys):
     assert kw["host"] == "127.0.0.1" and kw["port"] == 8123
     s = app.state.settings
     assert s.osmd_url == "" and s.data_dir == tmp_path / "web" and "127.0.0.1" in s.allowed_hosts
+    assert s.youtube is True
     out = capsys.readouterr()
     assert "http://127.0.0.1:8123/" in out.out and "注意" not in out.err
 
@@ -604,6 +720,9 @@ def test_cli_serve(monkeypatch, tmp_path, capsys):
     assert kw["host"] == "0.0.0.0" and "studio.lan" in s.allowed_hosts
     assert s.osmd_url == "http://127.0.0.1:9000/osmd.js" and s.osmd_integrity is None
     assert "注意" in capsys.readouterr().err
+
+    assert main(["serve", "--no-youtube"]) == 0
+    assert calls[-1][0].state.settings.youtube is False
 
     assert main(["serve", "--port", "0"]) == 2
     assert main(["serve", "--workers", "0"]) == 2

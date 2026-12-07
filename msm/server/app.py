@@ -46,6 +46,13 @@ STATIC = Path(__file__).parent / "static"
 CLIENT_HEADER = "x-msm-client"
 OSMD_URL = "https://cdn.jsdelivr.net/npm/opensheetmusicdisplay@3.0.0/build/opensheetmusicdisplay.min.js"
 OSMD_INTEGRITY = "sha256-kZszvcDoFC3sX10cWWU17WVKBER7ycYJ8ZXFkH3dVFQ="
+# Playback capture: the browser records what a tab plays (getDisplayMedia) and uploads it for analysis.
+# YouTube videos are played with YouTube's own embedded player (IFrame Player API); nothing is downloaded.
+YOUTUBE_API_URL = "https://www.youtube.com/iframe_api"
+YOUTUBE_EMBED_ORIGIN = "https://www.youtube-nocookie.com"  # privacy-enhanced embeds
+YOUTUBE_ID = re.compile(r"[A-Za-z0-9_-]{11}")
+CAPTURE_EXTENSIONS = {".webm", ".ogg", ".opus", ".m4a", ".mp4", ".wav"}  # what MediaRecorder writes
+CAPTURE_MAX_SECONDS = 15 * 60
 LOCAL_HOSTS = ["127.0.0.1", "localhost", "::1", "[::1]"]
 ANALYSIS_OPTION_KEYS = {"separation", "transcription", "melody_engine", "drums", "time_signature", "bpm", "key",
                         "chord_vocabulary", "offset", "duration"}
@@ -64,6 +71,7 @@ class ServerSettings:
     allowed_hosts: list[str] = field(default_factory=lambda: list(LOCAL_HOSTS))
     osmd_url: str = OSMD_URL  # score preview library ("" disables the preview)
     osmd_integrity: str | None = OSMD_INTEGRITY
+    youtube: bool = True  # play YouTube videos in the page for playback capture (loads YouTube's player)
     inline_jobs: bool = False  # run jobs in the request (tests)
     analyze_fn: Callable | None = None  # defaults to msm.analysis.pipeline.analyze
     generator_factory: Callable | None = None  # ArrangeOptions -> generator (tests); default: Claude API
@@ -272,6 +280,11 @@ def _clean_request(r: dict) -> dict:
             "max_measures": r.get("max_measures") if isinstance(r.get("max_measures"), int) else None}
 
 
+def clean_title(text: str | None, limit: int = 200) -> str:
+    """A one-line title typed by the user or taken from the video (control characters removed)."""
+    return " ".join(re.sub(r"[\x00-\x1f\x7f]", " ", str(text or "")).split())[:limit]
+
+
 def _ascii_safe(text: str) -> str:
     return re.sub(r"[^\w.\- ]", "_", text, flags=re.ASCII).strip() or "score"
 
@@ -322,9 +335,13 @@ def create_app(settings: ServerSettings | None = None) -> FastAPI:
             m = re.match(r"^(https?://[^/]+)", settings.osmd_url)
             cdn = f" {m.group(1)}" if m else ""
         html = html.replace("<!--OSMD-->", script)
-        csp = (f"default-src 'self'; script-src 'self'{cdn}; style-src 'self' 'unsafe-inline'; "
-               "img-src 'self' data: blob:; font-src 'self' data:; connect-src 'self'; object-src 'none'; "
-               "base-uri 'none'; form-action 'self'; frame-ancestors 'none'")
+        yt_script, frames = "", "'none'"
+        if settings.youtube:  # YouTube's player script and its privacy-enhanced embed frame
+            yt_script = " " + re.match(r"^https://[^/]+", YOUTUBE_API_URL).group(0)
+            frames = YOUTUBE_EMBED_ORIGIN
+        csp = (f"default-src 'self'; script-src 'self'{cdn}{yt_script}; style-src 'self' 'unsafe-inline'; "
+               "img-src 'self' data: blob:; font-src 'self' data:; connect-src 'self'; media-src 'self' blob:; "
+               f"frame-src {frames}; object-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'")
         return HTMLResponse(html, headers={"Content-Security-Policy": csp, "Cache-Control": "no-store"})
 
     # ------------------------------------------------------------------ info
@@ -340,6 +357,9 @@ def create_app(settings: ServerSettings | None = None) -> FastAPI:
                 "demucs": demucs_status(),
                 "difficulty": {k: {"label": lab, "text": text} for k, (lab, text) in DIFFICULTY_GUIDE.items()},
                 "max_upload_mb": settings.max_upload_mb, "preview": bool(settings.osmd_url),
+                "capture": {"max_seconds": CAPTURE_MAX_SECONDS, "youtube": settings.youtube,
+                            "youtube_api": YOUTUBE_API_URL if settings.youtube else None,
+                            "youtube_embed": YOUTUBE_EMBED_ORIGIN if settings.youtube else None},
                 "claude": {"sdk": importlib.util.find_spec("anthropic") is not None,
                            "api_key_env": "ANTHROPIC_API_KEY" in os.environ, "model": DEFAULT_MODEL,
                            "efforts": list(EFFORTS)}}
@@ -351,12 +371,17 @@ def create_app(settings: ServerSettings | None = None) -> FastAPI:
 
     @app.post("/api/jobs")
     async def create_job(file: UploadFile | None = File(None), url: str | None = Form(None),
-                         options: str | None = Form(None)) -> dict:
+                         options: str | None = Form(None), origin: str | None = Form(None),
+                         title: str | None = Form(None), youtube_id: str | None = Form(None)) -> dict:
         from ..analysis.pipeline import AnalysisError, AnalysisOptions
         from ..audio.fetch import FetchError, validate_url
         from ..audio.io import AUDIO_EXTENSIONS, MIDI_EXTENSIONS
 
+        if origin not in (None, "", "file", "capture"):
+            _error(400, "入力の種類（origin）が不正です")
         has_file = file is not None and bool(file.filename)
+        if origin == "capture" and not has_file:
+            _error(400, "取り込んだ音声がありません")
         if has_file == bool(url and url.strip()):
             _error(400, "ファイルか URL のどちらか一方を指定してください")
         try:
@@ -374,6 +399,8 @@ def create_app(settings: ServerSettings | None = None) -> FastAPI:
         except (AnalysisError, TypeError, ValueError) as e:
             _error(400, str(e))
 
+        if origin == "capture":
+            return await _start_capture(file, opts, title, youtube_id)
         if has_file:
             name = safe_filename(file.filename)
             suffix = Path(name).suffix.lower()
@@ -397,6 +424,34 @@ def create_app(settings: ServerSettings | None = None) -> FastAPI:
                 _error(400, str(e))
             job = jobs.new_job("analysis", source)
         _start_analysis(job, source, opts)
+        return job.summary()
+
+    async def _start_capture(file: UploadFile, opts, title: str | None, youtube_id: str | None) -> dict:
+        """Audio the browser recorded while a tab played (YouTube in this page, or another tab).
+
+        The recording is only kept while it is analysed: it is deleted afterwards and is never served.
+        """
+        suffix = Path(safe_filename(file.filename)).suffix.lower()
+        if suffix not in CAPTURE_EXTENSIONS:
+            _error(400, f"取り込んだ音声の形式に対応していません: {suffix or '（拡張子なし）'}")
+        vid = (youtube_id or "").strip()
+        if vid and not YOUTUBE_ID.fullmatch(vid):
+            _error(400, "YouTube の動画 ID が不正です")
+        song = clean_title(title)
+        info = {"type": "capture", "name": song or "再生中の音"}
+        if song:
+            info["title"] = song
+        if vid:
+            info["url"] = f"https://www.youtube.com/watch?v={vid}"
+        opts.trim_silence = True  # the silence before pressing play and after the song ended
+        job = jobs.new_job("analysis", song or "再生中の音")
+        path = job.dir / f"capture{suffix}"
+        try:
+            await _save_upload(file, path, settings.max_upload_mb)
+        except HTTPException:
+            jobs.delete(job.id)
+            raise
+        _start_analysis(job, str(path), opts, source_info=info, discard_input=True)
         return job.summary()
 
     async def _save_upload(file: UploadFile, path: Path, limit_mb: int) -> None:
@@ -457,7 +512,8 @@ def create_app(settings: ServerSettings | None = None) -> FastAPI:
             return jobs.finish(job, "編曲データを読み込みました").summary()
         _error(400, "Music Score Maker の解析結果（msm-analysis/1）または編曲（msm-arrangement/1）の JSON ではありません")
 
-    def _start_analysis(job: Job, source: str, opts) -> None:
+    def _start_analysis(job: Job, source: str, opts, source_info: dict | None = None,
+                        discard_input: bool = False) -> None:
         from ..analysis.pipeline import AnalysisError, analyze
         from ..arrange.context import song_title
         from ..audio.fetch import FetchError
@@ -468,11 +524,14 @@ def create_app(settings: ServerSettings | None = None) -> FastAPI:
 
         def work(j: Job) -> None:
             res = fn(source, opts, jobs.progress_fn(j), work_dir=j.dir)
+            if source_info is not None:  # where the audio came from (a capture has no file name of its own)
+                res.source = dict(source_info)
             j.result = res
             j.title = song_title(res)
             j.message = "解析完了"
 
-        jobs.run(job, work, (AnalysisError, AudioLoadError, FetchError, MidiLoadError, ValueError))
+        cleanup = (lambda: Path(source).unlink(missing_ok=True)) if discard_input else None
+        jobs.run(job, work, (AnalysisError, AudioLoadError, FetchError, MidiLoadError, ValueError), cleanup=cleanup)
 
     @app.get("/api/jobs/{jid}")
     def get_job(jid: str, request: Request) -> dict:

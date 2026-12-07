@@ -89,6 +89,9 @@ def _build_parser() -> argparse.ArgumentParser:
     w.add_argument("--no-preview", action="store_true",
                    help="楽譜プレビュー（CDN から OpenSheetMusicDisplay を読み込む）を使わない")
     w.add_argument("--osmd-url", help="OpenSheetMusicDisplay の読み込み元を変更（自前で配信する場合など）")
+    w.add_argument("--no-youtube", action="store_true",
+                   help="画面内での YouTube 再生（YouTube のプレーヤーを読み込む）を使わない。"
+                        "別のタブで再生している音の取り込みは使えます")
     return p
 
 
@@ -479,7 +482,7 @@ def cmd_serve(args) -> int:
     if args.host not in LOOPBACK and args.host not in ("0.0.0.0", "::"):
         hosts.append(args.host)
     settings = ServerSettings(data_dir=Path(args.data_dir) if args.data_dir else None, workers=args.workers,
-                              max_upload_mb=args.max_upload_mb, allowed_hosts=hosts)
+                              max_upload_mb=args.max_upload_mb, allowed_hosts=hosts, youtube=not args.no_youtube)
     if args.no_preview:
         settings.osmd_url = ""
     elif args.osmd_url:

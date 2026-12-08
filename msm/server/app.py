@@ -81,6 +81,7 @@ class ServerSettings:
     analyze_fn: Callable | None = None  # defaults to msm.analysis.pipeline.analyze
     generator_factory: Callable | None = None  # ArrangeOptions / RefineOptions -> generator (tests)
     claude_refine: bool = True  # touch up every analysis with Claude unless the request says otherwise
+    claude_review: bool = True  # ask Claude at the analysis' check points (instruments, tempo / meter) by default
 
 
 # ----------------------------------------------------------------------------- request bodies
@@ -223,6 +224,7 @@ def instrument_catalog() -> list[dict]:
 
 def analysis_view(res) -> dict:
     """What the UI shows about an analysis (compact; the full result is /analysis.json)."""
+    from ..analysis.pipeline import INSTRUMENT_NAMES
     from ..arrange.context import measure_count, song_title
     from ..arrange.text import chord_label, fmt_quarters
     from ..score.notation import MeterContext
@@ -245,10 +247,17 @@ def analysis_view(res) -> dict:
     tracks = []
     for t in res.tracks:
         pitches = [n.pitch for n in t.q_notes]
+        info = t.instrument_info or {}
+        inst = None
+        if t.instrument:
+            inst = {"family": t.instrument, "name": INSTRUMENT_NAMES.get(t.instrument, t.instrument),
+                    "by": info.get("by", ""), "confidence": info.get("confidence"),
+                    "probs": {k: round(float(v), 3) for k, v in sorted((info.get("probs") or {}).items(),
+                                                                         key=lambda kv: -kv[1])[:3]}}
         tracks.append({"name": t.name, "kind": t.kind, "label": t.label or t.name, "derived": t.derived,
                        "engine": t.engine, "count": len(t.q_drum_hits) if t.kind == "drums" else len(t.q_notes),
                        "range": [note_name(min(pitches)), note_name(max(pitches))] if pitches else None,
-                       "polyphony": round(float(t.stats.mean_polyphony or 0), 2)})
+                       "polyphony": round(float(t.stats.mean_polyphony or 0), 2), "instrument": inst})
     src = res.source or {}
     return {"title": song_title(res), "source": {k: src[k] for k in ("type", "name", "title", "url") if k in src},
             "duration": round(float(res.duration), 2), "tempo": round(float(res.grid.quarter_tempo), 1),
@@ -257,7 +266,8 @@ def analysis_view(res) -> dict:
                     "confidence": round(float(res.key_confidence), 3),
                     "candidates": [k for k, _ in res.key_candidates[:4]]},
             "chords": chords, "has_chords": any(c.chord is not None for c in res.chord_chart), "tracks": tracks,
-            "separation": (res.separation or {}).get("engine"), "warnings": list(res.warnings)}
+            "separation": (res.separation or {}).get("engine"), "warnings": list(res.warnings),
+            **({"review": res.review} if res.review else {})}
 
 
 def claude_info(settings: "ServerSettings") -> dict:
@@ -279,7 +289,8 @@ def claude_info(settings: "ServerSettings") -> dict:
     return {"backend": backend, "ready": ready, "login": login,
             "sdk": importlib.util.find_spec("anthropic") is not None,
             "api_key_env": "ANTHROPIC_API_KEY" in os.environ, "model": DEFAULT_MODEL, "efforts": list(EFFORTS),
-            "refine_default": settings.claude_refine, "assist_max_bars": MAX_BARS}
+            "refine_default": settings.claude_refine, "review_default": settings.claude_review,
+            "assist_max_bars": MAX_BARS}
 
 
 def refinement_view(job: Job) -> dict | None:
@@ -451,6 +462,8 @@ def create_app(settings: ServerSettings | None = None) -> FastAPI:
             _error(400, "解析オプションの形式が不正です")
         refine = raw.pop("claude_refine", None)
         refine = settings.claude_refine if refine is None else refine in (True, "true", "1", 1, "on")
+        review = raw.pop("claude_review", None)
+        review = settings.claude_review if review is None else review in (True, "true", "1", 1, "on")
         unknown = set(raw) - ANALYSIS_OPTION_KEYS
         if unknown:
             _error(400, f"未対応の解析オプションです: {', '.join(sorted(unknown))}")
@@ -461,7 +474,7 @@ def create_app(settings: ServerSettings | None = None) -> FastAPI:
             _error(400, str(e))
 
         if origin == "capture":
-            return await _start_capture(file, opts, title, youtube_id, refine)
+            return await _start_capture(file, opts, title, youtube_id, refine, review)
         if has_file:
             name = safe_filename(file.filename)
             suffix = Path(name).suffix.lower()
@@ -484,11 +497,11 @@ def create_app(settings: ServerSettings | None = None) -> FastAPI:
             except FetchError as e:
                 _error(400, str(e))
             job = jobs.new_job("analysis", source)
-        _start_analysis(job, source, opts, refine=refine)
+        _start_analysis(job, source, opts, refine=refine, review=review)
         return job.summary()
 
     async def _start_capture(file: UploadFile, opts, title: str | None, youtube_id: str | None,
-                             refine: bool = False) -> dict:
+                             refine: bool = False, review: bool = False) -> dict:
         """Audio the browser recorded while a tab played (YouTube in this page, or another tab).
 
         The recording is only kept while it is analysed: it is deleted afterwards and is never served.
@@ -513,7 +526,7 @@ def create_app(settings: ServerSettings | None = None) -> FastAPI:
         except HTTPException:
             jobs.delete(job.id)
             raise
-        _start_analysis(job, str(path), opts, source_info=info, discard_input=True, refine=refine)
+        _start_analysis(job, str(path), opts, source_info=info, discard_input=True, refine=refine, review=review)
         return job.summary()
 
     async def _save_upload(file: UploadFile, path: Path, limit_mb: int) -> None:
@@ -601,8 +614,27 @@ def create_app(settings: ServerSettings | None = None) -> FastAPI:
         j.unrefined, j.result = res, out.result
         j.refine = {"state": "applied"}
 
+    def _reviewer(j: Job, title: str):
+        """Claude for the analysis' check points: (reviewer, None) or (None, why Claude is not asked)."""
+        from ..arrange.login import NO_CLI, NOT_SIGNED_IN, claude_backend, login_status
+        from ..arrange.review import ClaudeReviewer, ReviewOptions
+
+        opts = ReviewOptions()
+        if settings.generator_factory is None:
+            if claude_backend() == "off":
+                return None, "Claude は無効になっています（MSM_CLAUDE_BACKEND=off）"
+            if opts.backend == "login":
+                st = login_status()
+                if not st["found"] or st["logged_in"] is False:
+                    return None, NO_CLI if not st["found"] else NOT_SIGNED_IN
+        make = (lambda: settings.generator_factory(opts)) if settings.generator_factory else None
+        report = jobs.progress_fn(j)
+        return ClaudeReviewer(opts, progress=lambda m: report(m), title=title, make=make), None
+
     def _start_analysis(job: Job, source: str, opts, source_info: dict | None = None,
-                        discard_input: bool = False, refine: bool = False) -> None:
+                        discard_input: bool = False, refine: bool = False, review: bool = False) -> None:
+        import inspect
+
         from ..analysis.pipeline import AnalysisError, analyze
         from ..arrange.context import song_title
         from ..audio.fetch import FetchError
@@ -610,9 +642,26 @@ def create_app(settings: ServerSettings | None = None) -> FastAPI:
         from ..audio.midi_io import MidiLoadError
 
         fn = settings.analyze_fn or analyze
+        try:
+            params = inspect.signature(fn).parameters
+            takes_reviewer = "reviewer" in params or any(p.kind is p.VAR_KEYWORD for p in params.values())
+        except (TypeError, ValueError):
+            takes_reviewer = False
+
+        from ..audio.io import MIDI_EXTENSIONS
+
+        is_midi = Path(source).suffix.lower() in MIDI_EXTENSIONS  # a MIDI file names its instruments and tempo
 
         def work(j: Job) -> None:
-            res = fn(source, opts, jobs.progress_fn(j), work_dir=j.dir)
+            extra, skipped = {}, None
+            if review and takes_reviewer and not is_midi:
+                reviewer, skipped = _reviewer(j, str((source_info or {}).get("title") or ""))
+                if reviewer is not None:
+                    extra["reviewer"] = reviewer
+            res = fn(source, opts, jobs.progress_fn(j), work_dir=j.dir, **extra)
+            if skipped and not res.review and any(t.kind != "drums" for t in res.tracks) \
+                    and (res.source or {}).get("type") != "midi":
+                res.review = {"steps": [], "skipped": skipped}
             if source_info is not None:  # where the audio came from (a capture has no file name of its own)
                 res.source = dict(source_info)
             j.result = res

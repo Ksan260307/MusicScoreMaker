@@ -122,6 +122,8 @@ class SourceTrack:
     stem: str | None = None  # name of the audio stem it was derived from
     engine: str = ""
     derived: bool = False  # True for lines extracted from another track (e.g. top line of the accompaniment)
+    instrument: str = ""  # family that plays it (msm.analysis.timbre.FAMILIES, "voice"); "" = unknown
+    instrument_info: dict = field(default_factory=dict)  # by (stem / model / claude), confidence, probs
     q_notes: list["QNote"] = field(default_factory=list)  # quantized notes (ticks)
     q_drum_hits: list["QDrumHit"] = field(default_factory=list)
     quantize_report: dict = field(default_factory=dict)
@@ -129,6 +131,7 @@ class SourceTrack:
     def to_dict(self) -> dict:
         return {"name": self.name, "kind": self.kind, "label": self.label, "stem": self.stem,
                 "engine": self.engine, "derived": self.derived, "stats": self.stats.to_dict(),
+                **({"instrument": self.instrument, "instrument_info": self.instrument_info} if self.instrument else {}),
                 "notes": [n.to_list() for n in self.notes],
                 "drum_hits": [h.to_list() for h in self.drum_hits],
                 "q_notes": [n.to_list() for n in self.q_notes],
@@ -139,6 +142,7 @@ class SourceTrack:
     def from_dict(cls, d: dict) -> "SourceTrack":
         return cls(name=d["name"], kind=d["kind"], label=d.get("label", ""), stem=d.get("stem"),
                    engine=d.get("engine", ""), derived=bool(d.get("derived", False)),
+                   instrument=d.get("instrument") or "", instrument_info=dict(d.get("instrument_info") or {}),
                    stats=SourceStats.from_dict(d.get("stats", {})),
                    notes=[NoteEvent.from_list(v) for v in d.get("notes", [])],
                    drum_hits=[DrumHit.from_list(v) for v in d.get("drum_hits", [])],

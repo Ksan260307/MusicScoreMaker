@@ -37,6 +37,7 @@ from .quantize import QuantizeParams, quantize_chords, quantize_drums, quantize_
 from .rhythm import RhythmResult, analyze_rhythm, refine_downbeat
 from .separation import METHODS as SEPARATION_METHODS
 from .separation import STEM_LABELS, SeparationResult, separate
+from .timbre import label_instruments, settle_lines
 from .tonal import (ChordParams, KeyResult, estimate_key, mean_polyphony, recognize_chords,
                     recognize_chords_from_notes)
 from .transcribe import (
@@ -58,6 +59,10 @@ RESULT_FORMAT = "msm-analysis/1"
 MELODY_RANGE = (36, 96)
 BASS_RANGE = (23, 67)
 SILENT_STEM_DB = -32.0  # stems this far below the mix RMS are considered empty
+# General MIDI program families -> the instrument families of msm.analysis.timbre
+GM_FAMILY = {"piano": "keyboard", "chromatic": "keyboard", "organ": "organ", "guitar": "guitar", "bass": "bass",
+             "strings": "strings", "ensemble": "strings", "brass": "brass", "reed": "wind", "pipe": "wind",
+             "synth_lead": "synth", "synth_pad": "synth"}
 
 
 class AnalysisError(Exception):
@@ -81,6 +86,7 @@ class AnalysisOptions:
     trim_silence: bool = False  # drop silence before the music starts and after it ends (playback captures)
     quantize: QuantizeParams = field(default_factory=QuantizeParams)
     keep_stems: bool = False  # keep separated stem audio on the result (not serialised)
+    instruments: bool = True  # tell the instruments of the tracks apart (msm.analysis.timbre)
 
     @classmethod
     def from_dict(cls, d: dict | None) -> "AnalysisOptions":
@@ -154,6 +160,7 @@ class AnalysisResult:
     timings: dict = field(default_factory=dict)
     stems: dict = field(default_factory=dict, repr=False)  # name -> mono audio at SR (not serialised)
     refinement: dict = field(default_factory=dict)  # Claude's touch-up (msm.arrange.refine): summary, changes
+    review: dict = field(default_factory=dict)  # Claude's checks during the analysis (msm.arrange.review)
 
     # ----------------------------------------------------------- accessors
     @property
@@ -189,6 +196,7 @@ class AnalysisResult:
             "engines": self.engines, "options": self.options, "warnings": self.warnings,
             "timings": {k: round(v, 3) for k, v in self.timings.items()},
             **({"refinement": self.refinement} if self.refinement else {}),
+            **({"review": self.review} if self.review else {}),
         }
 
     @classmethod
@@ -203,7 +211,8 @@ class AnalysisResult:
             chord_chart=[QChord.from_dict(c) for c in d["chord_chart"]],
             tracks=[SourceTrack.from_dict(t) for t in d["tracks"]], separation=d.get("separation", {}),
             engines=d.get("engines", {}), options=d.get("options", {}), warnings=list(d.get("warnings", [])),
-            timings=dict(d.get("timings", {})), refinement=dict(d.get("refinement") or {}))
+            timings=dict(d.get("timings", {})), refinement=dict(d.get("refinement") or {}),
+            review=dict(d.get("review") or {}))
 
     def save(self, path: str | Path) -> Path:
         p = Path(path)
@@ -221,8 +230,8 @@ class AnalysisResult:
 class _Progress:
     """Maps stage-local progress to the overall fraction."""
 
-    STAGES = {"load": 0.05, "separate": 0.35, "rhythm": 0.08, "transcribe": 0.32, "drums": 0.05,
-              "tonal": 0.10, "quantize": 0.05}
+    STAGES = {"load": 0.05, "separate": 0.35, "rhythm": 0.08, "transcribe": 0.30, "drums": 0.05,
+              "instruments": 0.02, "tonal": 0.10, "quantize": 0.05}
 
     def __init__(self, fn: ProgressFn | None):
         self.fn = fn
@@ -321,7 +330,9 @@ def is_url(source: str) -> bool:
 # Audio analysis
 # ---------------------------------------------------------------------------
 def analyze_audio(audio: Audio, options: AnalysisOptions | None = None, progress: ProgressFn | None = None,
-                  source: dict | None = None) -> AnalysisResult:
+                  source: dict | None = None, reviewer=None) -> AnalysisResult:
+    """Analyse audio. ``reviewer``: asks Claude at the check points (msm.arrange.review.ClaudeReviewer;
+    duck-typed: ``wants(step)``, ``instruments(...)``, ``rhythm(...)``, ``error``, ``usage``, ``model``)."""
     opts = options or AnalysisOptions()
     opts.validate()
     prog = _Progress(progress)
@@ -441,6 +452,19 @@ def analyze_audio(audio: Audio, options: AnalysisOptions | None = None, progress
             tracks.append(t)
             engines_used["drums"] = t.engine
 
+    # --- instruments (with the drums known: in a band the lowest line is a bass)
+    review_steps: list[dict] = []
+    if opts.instruments:
+        prog.start("instruments", "楽器を聞き分けています")
+        label_instruments(tracks, stems, SR, settle=False)
+        if reviewer is not None and reviewer.wants("instruments") and any(t.kind != "drums" for t in tracks):
+            prog.update("Claude に楽器を確認しています", 0.3)
+            review_steps.append(review_instruments(reviewer, tracks, source or {}, sep.engine, duration))
+        settle_lines(tracks)
+        for t in tracks:
+            if t.instrument_info.get("merged_bass"):  # the bass line went back into its instrument's part
+                t.stats = compute_stats(t.notes, duration, t.stats.rms_db)
+
     # --- tonal
     prog.start("tonal", "調とコードを解析しています")
     key, key_res, chords = analyze_tonal(mix, stems, present, sep.engine, tracks, grid, opts)
@@ -449,6 +473,11 @@ def analyze_audio(audio: Audio, options: AnalysisOptions | None = None, progress
     if not opts.bpm:
         grid = refine_tempo_level(grid, tracks)
     grid = refine_bar_lines(feats_mix, grid, tracks, chords)
+    fixed = tuple(k for k, v in (("tempo", opts.bpm), ("time_signature", opts.time_signature)) if v)
+    if reviewer is not None and reviewer.wants("rhythm") and len(fixed) < 2:
+        prog.update("Claude にテンポと拍子を確認しています", 0.99)
+        grid, step = review_rhythm(reviewer, grid, rhythm, tracks, chords, key, source or {}, fixed, feats_mix)
+        review_steps.append(step)
 
     # --- quantization
     prog.start("quantize", "音符を拍に合わせています")
@@ -470,9 +499,77 @@ def analyze_audio(audio: Audio, options: AnalysisOptions | None = None, progress
                     "stem_rms_db": {k: round(v - mix_db, 2) for k, v in stem_db.items()}},
         engines={"available": available_engines(), "used": engines_used},
         options=opts.to_dict(), warnings=warnings, timings=prog.timings)
+    if review_steps:
+        result.review = {"steps": review_steps, "model": str(getattr(reviewer, "model", "")),
+                         "usage": dict(getattr(reviewer, "usage", {}) or {})}
     if opts.keep_stems:
         result.stems = stems
     return result
+
+
+# ---------------------------------------------------------------------------
+# Claude's check points (msm.arrange.review asks; the answers are applied here)
+# ---------------------------------------------------------------------------
+REVIEW_FAMILIES = ("keyboard", "organ", "guitar", "strings", "brass", "wind", "synth", "bass", "voice")
+INSTRUMENT_NAMES = {"keyboard": "ピアノ", "organ": "オルガン", "guitar": "ギター", "strings": "弦楽器",
+                    "brass": "金管楽器", "wind": "木管楽器", "synth": "シンセ", "bass": "ベース", "voice": "歌", "": "不明"}
+
+
+def review_instruments(reviewer, tracks: list[SourceTrack], source: dict, separation: str, duration: float) -> dict:
+    """Claude's instrument for each pitched track; applied when it is sure (high / medium)."""
+    pitched = [t for t in tracks if t.kind != "drums" and t.notes]
+    ans = reviewer.instruments(pitched, source=source, separation=separation, duration=duration)
+    if ans is None:
+        return {"step": "instruments", "state": "failed", "error": str(reviewer.error or "Claude の答えがありません")}
+    by_name = {t.name: t for t in pitched}
+    changes = []
+    for row in ans["tracks"]:
+        t = by_name.get(str(row.get("track")))
+        fam = str(row.get("instrument") or "keep")
+        if t is None or fam == "keep" or fam not in REVIEW_FAMILIES or fam == t.instrument:
+            continue
+        sure = row.get("confidence") in ("high", "medium")
+        changes.append({"track": t.name, "label": t.label, "before": INSTRUMENT_NAMES.get(t.instrument, t.instrument),
+                        "after": INSTRUMENT_NAMES.get(fam, fam), "confidence": str(row.get("confidence") or ""),
+                        "reason": str(row.get("reason") or "")[:300], "applied": sure})
+        if sure:
+            before = {k: v for k, v in (t.instrument_info or {}).items() if k != "probs"}
+            t.instrument_info = {"by": "claude", "confidence": 0.9 if row.get("confidence") == "high" else 0.7,
+                                 "reason": changes[-1]["reason"], "before": {"instrument": t.instrument, **before},
+                                 **({"probs": t.instrument_info["probs"]} if (t.instrument_info or {}).get("probs") else {})}
+            t.instrument = fam
+    return {"step": "instruments", "state": "applied" if any(c["applied"] for c in changes) else "unchanged",
+            "song": ans["song"], "summary": ans["summary"], "changes": changes}
+
+
+def review_rhythm(reviewer, grid: BeatGrid, rhythm: RhythmResult, tracks: list[SourceTrack],
+                  chords: list[ChordSegment], key: Key, source: dict, fixed: tuple[str, ...],
+                  feats: AudioFeatures) -> tuple[BeatGrid, dict]:
+    """Claude's tempo level and meter; applied (and the bar lines placed again) when it is sure (high)."""
+    ans = reviewer.rhythm(grid=grid, rhythm=rhythm.to_dict(), tracks=tracks, chords=chords, key=key, source=source,
+                          fixed=fixed)
+    if ans is None:
+        return grid, {"step": "rhythm", "state": "failed", "error": str(reviewer.error or "Claude の答えがありません")}
+    before = {"tempo": round(grid.tempo, 1), "time_signature": str(grid.time_signature)}
+    step = {"step": "rhythm", "state": "unchanged", "song": ans["song"], "reason": ans["reason"],
+            "confidence": ans["confidence"], "proposed": {"tempo": ans["tempo"], "time_signature": ans["time_signature"]},
+            "before": before, "after": before}
+    tempo = ans["tempo"] if "tempo" not in fixed else "keep"
+    meter = ans["time_signature"] if "time_signature" not in fixed else "keep"
+    if ans["confidence"] != "high" or (tempo == "keep" and meter in ("keep", str(grid.time_signature))):
+        return grid, step
+    new = grid
+    try:
+        if tempo in ("half", "double"):
+            new = new.scaled(0.5 if tempo == "half" else 2)
+        if meter != "keep" and meter != str(new.time_signature):
+            new = new.with_meter(TimeSignature.parse(meter))
+    except ValueError as e:
+        step["error"] = f"適用できませんでした: {e}"
+        return grid, step
+    new = refine_bar_lines(feats, new, tracks, chords)
+    step.update(state="applied", after={"tempo": round(new.tempo, 1), "time_signature": str(new.time_signature)})
+    return new, step
 
 
 def analyze_drums(stems: dict[str, np.ndarray], present: set[str], approximate: bool, stem_db: dict[str, float],
@@ -711,8 +808,11 @@ def analyze_midi(path: str | Path, options: AnalysisOptions | None = None,
             kind = "melody"
         else:
             kind = "harmony"
+        # the program names the instrument; program 0 on a melody is usually just "no program given"
+        inst = "" if kind == "melody" and mt.program == 0 else GM_FAMILY.get(family, "")
         tracks.append(SourceTrack(name, kind, notes=list(mt.notes), stats=stats, label=mt.name or name,
-                                  engine=f"midi:{family}"))
+                                  engine=f"midi:{family}", instrument=inst,
+                                  instrument_info={"by": "midi", "program": mt.program} if inst else {}))
 
     prog.start("tonal", "調とコードを解析しています")
     pitched = [n for t in tracks if t.kind != "drums" for n in t.notes]
@@ -751,8 +851,11 @@ def analyze_midi(path: str | Path, options: AnalysisOptions | None = None,
 # Entry point
 # ---------------------------------------------------------------------------
 def analyze(source: str | Path, options: AnalysisOptions | None = None, progress: ProgressFn | None = None,
-            work_dir: str | Path | None = None) -> AnalysisResult:
+            work_dir: str | Path | None = None, reviewer=None) -> AnalysisResult:
     """Analyse an audio/video file, a MIDI file or a URL (YouTube etc.).
+
+    ``reviewer``: Claude's check points during an audio analysis (see :func:`analyze_audio`); a MIDI file
+    names its instruments and tempo itself.
 
     Only analyse material you have the right to use. Downloading from video
     sites may be restricted by their terms of service.
@@ -778,7 +881,7 @@ def analyze(source: str | Path, options: AnalysisOptions | None = None, progress
                     "uploader": fetched.uploader, "extractor": fetched.extractor}
             # the download took the first 5 %: keep the overall progress monotonic
             rest = (lambda m, f: progress(m, 0.05 + 0.95 * f)) if progress else None
-            return analyze_audio(audio, opts, rest, info)
+            return analyze_audio(audio, opts, rest, info, reviewer=reviewer)
         finally:
             if tmp is not None:
                 tmp.cleanup()
@@ -788,4 +891,4 @@ def analyze(source: str | Path, options: AnalysisOptions | None = None, progress
     if p.suffix.lower() in MIDI_EXTENSIONS:
         return analyze_midi(p, opts, progress)
     audio = load_audio(p, max_duration=opts.max_duration)
-    return analyze_audio(audio, opts, progress, {"type": "file", "name": p.name})
+    return analyze_audio(audio, opts, progress, {"type": "file", "name": p.name}, reviewer=reviewer)

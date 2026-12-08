@@ -113,7 +113,10 @@ def _add_analysis_args(a: argparse.ArgumentParser) -> None:
                    help="コードの語彙")
     a.add_argument("--no-drums", action="store_true", help="ドラム採譜を行わない")
     a.add_argument("--no-claude", action="store_true",
-                   help="解析後の Claude による手直しをしない（既定では Claude のログインがあれば手直しする）")
+                   help="Claude を使わない（既定では Claude のログインがあれば、解析の途中で楽器・テンポ・拍子を確認し、"
+                        "解析後に手直しする）")
+    a.add_argument("--no-claude-review", action="store_true",
+                   help="解析の途中の Claude の確認（楽器・テンポ・拍子）だけをしない")
     a.add_argument("--claude-backend", choices=["login", "api"], default=None,
                    help="Claude の使い方: login = Claude にログイン（Claude Code、既定）/ api = API キー")
     a.add_argument("-q", "--quiet", action="store_true", help="進捗を表示しない")
@@ -128,10 +131,18 @@ def _summary(res) -> str:
         + (" ..." if len(res.chord_chart) > 16 else ""),
         "トラック:",
     ]
+    from .analysis.pipeline import INSTRUMENT_NAMES
+
     for t in res.tracks:
         n = len(t.drum_hits) if t.kind == "drums" else len(t.notes)
+        inst = ""
+        if t.instrument:
+            by = (t.instrument_info or {}).get("by", "")
+            how = {"model": "音色から推定", "source": "元のパートと同じ", "claude": "Claude", "line": "最低音の線",
+                   "stem": "分離", "midi": "MIDI"}.get(by, by)
+            inst = f"  楽器: {INSTRUMENT_NAMES.get(t.instrument, t.instrument)}（{how}）"
         lines.append(f"  - {t.label or t.name} [{t.kind}] {n} {'打' if t.kind == 'drums' else '音'}"
-                     f"  ({t.engine})")
+                     f"  ({t.engine}){inst}")
     rec = [s for s in res.part_suggestions() if s.recommended]
     if rec:
         lines.append("おすすめパート:")
@@ -166,8 +177,11 @@ def _run_analysis(args):
             last["pct"] = pct
             print(f"\r[{pct:3d}%] {message}\033[K", end="", file=sys.stderr, flush=True)
 
+    reviewer = None
+    if not getattr(args, "no_claude", True) and not getattr(args, "no_claude_review", False):
+        reviewer = _claude_reviewer(args)
     try:
-        res = analyze(args.source, _analysis_options(args), progress)
+        res = analyze(args.source, _analysis_options(args), progress, reviewer=reviewer)
     except (AnalysisError, AudioLoadError, FetchError, MidiLoadError, ValueError) as e:
         if not args.quiet:
             print(file=sys.stderr)
@@ -175,25 +189,66 @@ def _run_analysis(args):
         return 2
     if not args.quiet:
         print(file=sys.stderr)
+        _print_review(res)
     if not getattr(args, "no_claude", True) and any(t.kind != "drums" for t in res.tracks):
         res = _claude_refine(res, args)
     return res
 
 
-def _claude_refine(res, args):
-    """Claude's touch-up of the analysis (skipped, with a note, when Claude is not available)."""
-    from .arrange import ArrangeError, RefineOptions, claude_backend, login_status, refine_analysis
+def _claude_backend_ready(args, what: str) -> str | None:
+    """The Claude backend to use, or None (with a note) when Claude cannot be used."""
+    from .arrange import claude_backend, login_status
 
     backend = args.claude_backend or claude_backend()
     if backend == "off":
-        return res
+        return None
     if backend == "login":
         st = login_status()
         if not st["found"] or st["logged_in"] is False:
             from .arrange.login import NO_CLI, NOT_SIGNED_IN
 
-            print(f"Claude の手直しは行いません: {NO_CLI if not st['found'] else NOT_SIGNED_IN}", file=sys.stderr)
-            return res
+            print(f"Claude の{what}は行いません: {NO_CLI if not st['found'] else NOT_SIGNED_IN}", file=sys.stderr)
+            return None
+    return backend
+
+
+def _claude_reviewer(args):
+    """Claude for the analysis' check points (instruments, tempo / meter), or None."""
+    from .arrange.review import ClaudeReviewer, ReviewOptions
+
+    backend = _claude_backend_ready(args, "確認")
+    if backend is None:
+        return None
+    say = None if args.quiet else (lambda m: print(f"\r{m}\033[K", end="", file=sys.stderr, flush=True))
+    return ClaudeReviewer(ReviewOptions(backend=backend), progress=say)
+
+
+def _print_review(res) -> None:
+    for step in (res.review or {}).get("steps", []):
+        what = {"instruments": "楽器", "rhythm": "テンポ・拍子"}.get(step.get("step"), step.get("step"))
+        if step.get("state") == "failed":
+            print(f"Claude の確認（{what}）: できませんでした — {step.get('error', '')}", file=sys.stderr)
+            continue
+        if step.get("step") == "instruments":
+            done = [c for c in step.get("changes", []) if c.get("applied")]
+            line = "、".join(f"{c['label']}: {c['before']} → {c['after']}" for c in done) or "変更なし"
+            print(f"Claude の確認（楽器）: {line}" + (f" — {step['summary']}" if step.get("summary") else ""),
+                  file=sys.stderr)
+        else:
+            b, a = step.get("before", {}), step.get("after", {})
+            line = ("変更なし" if step.get("state") != "applied" else
+                    f"{b.get('tempo')} BPM {b.get('time_signature')} → {a.get('tempo')} BPM {a.get('time_signature')}")
+            print(f"Claude の確認（テンポ・拍子）: {line}" + (f" — {step['reason']}" if step.get("reason") else ""),
+                  file=sys.stderr)
+
+
+def _claude_refine(res, args):
+    """Claude's touch-up of the analysis (skipped, with a note, when Claude is not available)."""
+    from .arrange import ArrangeError, RefineOptions, refine_analysis
+
+    backend = _claude_backend_ready(args, "手直し")
+    if backend is None:
+        return res
     say = None if args.quiet else (lambda m: print(f"\r{m}\033[K", end="", file=sys.stderr, flush=True))
     try:
         out = refine_analysis(res, RefineOptions(backend=backend), progress=say)

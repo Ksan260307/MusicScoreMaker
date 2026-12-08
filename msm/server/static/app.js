@@ -304,6 +304,7 @@ function analysisOptions() {
   }
   out.drums = $("#opt-drums").checked;
   out.claude_refine = $("#opt-claude-refine").checked;
+  out.claude_review = $("#opt-claude-review").checked;
   return out;
 }
 
@@ -337,6 +338,68 @@ function setupClaudeRefine() {
   $("#claude-refine-note").textContent = acc.ok
     ? `（調・コード・音の明らかな誤りを Claude が見直します。${claudeCost(c)}）`
     : `（${acc.text}）`;
+  $("#opt-claude-review").checked = c.review_default !== false && acc.ok;
+  $("#claude-review-note").textContent = acc.ok
+    ? "（どの楽器のパートか、テンポの倍・半分や拍子の読み違いを、曲名と解析結果から Claude が確かめます）"
+    : `（${acc.text}）`;
+}
+
+const INSTRUMENT_BY = { model: "音色から推定", source: "元のパートと同じ", claude: "Claude", line: "最低音の線",
+  stem: "音源分離", midi: "MIDI" };
+
+/** The instrument a track was found to be played by: name, how it was decided, and the sound's odds. */
+function instrumentCell(t) {
+  const i = t.instrument;
+  if (!i) return "—";
+  const how = INSTRUMENT_BY[i.by] || i.by || "";
+  const pct = typeof i.confidence === "number" && i.by === "model" ? ` ${Math.round(i.confidence * 100)}%` : "";
+  const odds = Object.entries(i.probs || {}).map(([k, v]) => `${FAMILY_NAMES[k] || k} ${Math.round(v * 100)}%`).join("・");
+  return h("span", { title: odds ? `音色から: ${odds}` : how },
+    h("strong", {}, i.name), h("span", { class: "muted" }, `（${how}${pct}）`));
+}
+
+const FAMILY_NAMES = { keyboard: "ピアノ", organ: "オルガン", guitar: "ギター", strings: "弦楽器", brass: "金管楽器",
+  wind: "木管楽器", synth: "シンセ", bass: "ベース", voice: "歌" };
+
+/** Claude's checks during the analysis (instruments, tempo / meter): what it said and what was changed. */
+function renderReview(a) {
+  const r = a.review;
+  if (!r) return null;
+  if (r.skipped) {
+    return h("div", { class: "refine-box muted-box" }, h("strong", {}, "解析の途中の Claude の確認: "),
+      `行いませんでした（${r.skipped}）`);
+  }
+  const items = [];
+  for (const s of r.steps || []) {
+    const what = s.step === "instruments" ? "楽器" : "テンポ・拍子";
+    if (s.state === "failed") {
+      items.push(h("li", { class: "skipped" }, h("span", { class: "badge gray" }, what), ` 確認できませんでした（${s.error || ""}）`));
+      continue;
+    }
+    if (s.step === "instruments") {
+      const changes = s.changes || [];
+      if (!changes.length) items.push(h("li", {}, h("span", { class: "badge gray" }, what), " 推定どおり", s.summary ? h("span", { class: "muted" }, `（${s.summary}）`) : null));
+      for (const c of changes) {
+        items.push(h("li", { class: c.applied ? "" : "skipped" }, h("span", { class: "badge gray" }, what), ` ${c.label}： ${c.before} → `,
+          h("strong", {}, c.after), c.reason ? h("span", { class: "muted" }, `（${c.reason}）`) : null,
+          c.applied ? null : h("span", { class: "muted" }, " — 未適用: 確信度が低いため")));
+      }
+    } else {
+      const b = s.before || {}, af = s.after || {}, p = s.proposed || {};
+      const proposed = (p.tempo && p.tempo !== "keep") || (p.time_signature && p.time_signature !== "keep");
+      const text = s.state === "applied" ? [`♩ = ${b.tempo}・${b.time_signature} → `, h("strong", {}, `♩ = ${af.tempo}・${af.time_signature}`)]
+        : proposed ? `提案（${{ half: "テンポ半分", double: "テンポ倍" }[p.tempo] || ""}${p.time_signature && p.time_signature !== "keep" ? ` ${p.time_signature}` : ""}）は確信度が低いため未適用`
+          : "解析どおり";
+      items.push(h("li", { class: s.state === "applied" || !proposed ? "" : "skipped" }, h("span", { class: "badge gray" }, what), " ", text,
+        s.reason ? h("span", { class: "muted" }, `（${s.reason}）`) : null));
+    }
+  }
+  const songs = [...new Set((r.steps || []).map((s) => s.song).filter(Boolean))];
+  return h("div", { class: "refine-box" },
+    h("div", { class: "refine-head" }, h("div", {}, h("strong", {}, "解析の途中の Claude の確認"),
+      r.model ? h("span", { class: "muted" }, `：${r.model}`) : null)),
+    songs.length ? h("p", { class: "summary-text" }, songs[0]) : null,
+    h("ul", { class: "refine-list" }, items));
 }
 
 async function startAnalysis() {
@@ -985,14 +1048,16 @@ function renderAnalysis(job) {
   const rows = a.tracks.map((t) => h("tr", {},
     h("td", {}, t.label, t.derived ? h("span", { class: "badge gray", style: "margin-left:.4rem" }, "抽出") : null),
     h("td", {}, KIND_LABELS[t.kind] || t.kind),
+    h("td", {}, instrumentCell(t)),
     h("td", {}, t.kind === "drums" ? `${fmtInt(t.count)} 打` : `${fmtInt(t.count)} 音`),
     h("td", {}, t.range ? `${t.range[0]} 〜 ${t.range[1]}` : "—"),
     h("td", {}, t.kind === "drums" ? "—" : t.polyphony),
     h("td", {}, t.engine || "—")));
   const table = h("div", { class: "table-wrap" }, h("table", {},
-    h("thead", {}, h("tr", {}, ["トラック", "種類", "音数", "音域", "平均同時発音数", "採譜エンジン"].map((x) => h("th", {}, x)))),
+    h("thead", {}, h("tr", {}, ["トラック", "種類", "楽器", "音数", "音域", "平均同時発音数", "採譜エンジン"].map((x) => h("th", {}, x)))),
     h("tbody", {}, rows)));
-  fill(sec, head, sourceLine, stats, isArr ? null : renderRefinement(job), warnings, chords, h("h3", {}, "トラック"), table);
+  fill(sec, head, sourceLine, stats, isArr ? null : renderReview(a), isArr ? null : renderRefinement(job), warnings, chords,
+    h("h3", {}, "トラック"), table);
   show(sec);
 }
 

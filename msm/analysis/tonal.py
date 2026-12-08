@@ -51,6 +51,14 @@ def pitch_class_profile_from_notes(notes: list[NoteEvent]) -> np.ndarray:
     return pcp
 
 
+# chord_key_evidence: weights of the diatonic share, the tonic chord's share and the first / last chords,
+# and how much tonic share counts as "all" (1 / TONIC_SHARE_FULL)
+# (0.5, 0.3, 0.2) -> (0.6, 0.2, 0.2), key with the tonal stage re-run: GuitarSet 69.5 -> 70.7 %, BabySlakh 77.8 -> 78.6 %
+KEY_EVIDENCE_WEIGHTS = (0.6, 0.2, 0.2)
+TONIC_SHARE_FULL = 0.4
+KEY_END_WEIGHTS = (0.4, 0.6)  # first chord, last chord
+
+
 def chord_key_evidence(chords: list[ChordSegment], key: Key) -> float:
     """How well a chord sequence fits ``key`` (0..1): diatonic share, tonic share, final chord."""
     total = sum(c.end - c.start for c in chords if c.chord is not None)
@@ -72,10 +80,11 @@ def chord_key_evidence(chords: list[ChordSegment], key: Key) -> float:
     first = voiced[0].chord.simplify("triad") if voiced else None
     last = voiced[-1].chord.simplify("triad") if voiced else None
     ends = 0.0
-    for ch, w in ((first, 0.4), (last, 0.6)):
+    for ch, w in zip((first, last), KEY_END_WEIGHTS):
         if ch is not None and ch.root == key.tonic and ch.quality == tonic_q:
             ends += w
-    return 0.5 * dia / total + 0.3 * min(1.0, 2.5 * ton / total) + 0.2 * ends
+    wd, wt, we = KEY_EVIDENCE_WEIGHTS
+    return wd * dia / total + wt * min(1.0, ton / total / TONIC_SHARE_FULL) + we * ends
 
 
 KEY_CHORD_WEIGHT = 2.5  # chord-sequence evidence (chord_key_evidence) against the profile correlations

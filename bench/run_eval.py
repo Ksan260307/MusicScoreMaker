@@ -39,11 +39,17 @@ from msm.evaluation import event_prf  # noqa: E402
 from msm.model import NoteEvent  # noqa: E402
 
 STEM_CACHE = ROOT / "data" / "eval" / "stems"
-DATASETS = ("guitarset", "babyslakh", "groove")
+DATASETS = ("guitarset", "babyslakh", "groove", "maestro")  # "ytlike" (derived copies) on request
 
 
 def _safe(item_id: str) -> str:
     return item_id.replace("/", "__").replace("@", "_at_")
+
+
+def stem_key(item: ed.Item) -> str:
+    """Stem cache name: a YouTube-like copy shares its source's id but not its audio, so its stems are kept apart."""
+    yt = item.meta.get("ytlike")
+    return _safe(item.id) + (f"__yt-{yt['recipe']}" if yt else "")
 
 
 def _prf(p: PRF) -> dict:
@@ -366,6 +372,7 @@ def evaluate_item(item: ed.Item, out_dir: Path, levels: list[int], separation: s
 
     rec: dict = {"id": item.id, "dataset": item.dataset, "category": item.category, "offset": item.offset,
                  "meta": {k: v for k, v in item.meta.items() if k not in ("jams", "dir")}}
+    separation = item.meta.get("separation") or separation  # a YouTube-like copy names its source's setting
     t0 = time.perf_counter()
     gt = ed.load_gt(item)
     rec["meta"].update({k: v for k, v in item.meta.items() if k == "instruments"})
@@ -375,7 +382,7 @@ def evaluate_item(item: ed.Item, out_dir: Path, levels: list[int], separation: s
             result = AnalysisResult.load(apath)
             rec["reused"] = True
         else:
-            _STEM_PATH["path"] = STEM_CACHE / separation / f"{_safe(item.id)}.flac"
+            _STEM_PATH["path"] = STEM_CACHE / separation / f"{stem_key(item)}.flac"
             opts = AnalysisOptions(separation=separation, offset=item.offset, duration=item.duration)
             t1 = time.perf_counter()
             result = analyze(item.audio, opts)

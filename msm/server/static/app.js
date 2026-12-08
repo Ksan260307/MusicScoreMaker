@@ -1279,9 +1279,18 @@ function mountEditor(score) {
   if (!window.MsmEditor || !score.editor) return;
   const job = state.job;
   const base = score.base || score.id;
+  const claude = state.info.claude || {};
   state.editor = window.MsmEditor.mount(box, {
     model: score.editor,
     apply: (ops) => api(`/api/jobs/${job.id}/scores/${base}/edit`, { method: "POST", body: { ops } }),
+    assist: {  // "Claude に頼む": Claude proposes edits, the user picks the ones to apply
+      access: claudeAccess(claude),
+      cost: claudeCost(claude),
+      maxBars: claude.assist_max_bars || 64,
+      start: (body) => api(`/api/jobs/${job.id}/scores/${base}/assist`, { method: "POST", body }),
+      poll: (id) => api(`/api/jobs/${job.id}/assists/${id}`),
+      cancel: (id) => api(`/api/jobs/${job.id}/assists/${id}/cancel`, { method: "POST" }),
+    },
     onChange: (view) => {
       if (!state.job || state.job.id !== job.id || !state.score || (state.score.base || state.score.id) !== base) return;
       state.score = view;
@@ -1603,7 +1612,7 @@ async function startArrangement() {
   } catch (e) {
     err.textContent = e.message;
   } finally {
-    btn.disabled = !state.info.claude.sdk;
+    btn.disabled = !claudeAccess(state.info.claude).ok;
   }
 }
 

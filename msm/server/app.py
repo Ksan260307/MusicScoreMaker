@@ -12,6 +12,9 @@
   GET    /api/jobs/{id}/arrangement.json     arrangement (msm-arrangement/1)
   POST   /api/jobs/{id}/scores               build a score from part settings -> MusicXML for the preview
   POST   /api/jobs/{id}/scores/{sid}/edit    apply manual edits (the full edit list) to built score sid
+  POST   /api/jobs/{id}/scores/{sid}/assist  ask Claude to adjust the (edited) score: edits to review and apply
+  GET    /api/jobs/{id}/assists/{aid}        state of Claude's proposal (polled), the proposal when done
+  POST   /api/jobs/{id}/assists/{aid}/cancel stop waiting for Claude's proposal
   GET    /api/jobs/{id}/scores/{sid}/{fmt}   download: musicxml | mxl | mid | json
   POST   /api/jobs/{id}/refinement           use the analysis with / without Claude's touch-up
   POST   /api/jobs/{id}/arrange              new Claude arrangement job (the user's Claude sign-in or API account)
@@ -115,6 +118,15 @@ class ScoreBody(BaseModel):
 
 class EditBody(BaseModel):
     ops: list[dict[str, Any]] = Field(default_factory=list, max_length=5000)
+
+
+class AssistBody(BaseModel):
+    instruction: str = Field(..., max_length=1000)
+    ops: list[dict[str, Any]] = Field(default_factory=list, max_length=5000)  # the editor's edit list
+    parts: list[str] = Field(default_factory=list, max_length=50)  # parts Claude may change (empty = all)
+    from_bar: int | None = Field(None, ge=1)
+    to_bar: int | None = Field(None, ge=1)
+    effort: Literal["low", "medium", "high"] = "medium"
 
 
 class ArrangeBody(BaseModel):
@@ -250,6 +262,7 @@ def analysis_view(res) -> dict:
 
 def claude_info(settings: "ServerSettings") -> dict:
     """How Claude is reached (no account details): the backend, the sign-in state, the API key's presence."""
+    from ..arrange.assist import MAX_BARS
     from ..arrange.claude import DEFAULT_MODEL, EFFORTS
     from ..arrange.login import claude_backend, login_status
 
@@ -266,7 +279,7 @@ def claude_info(settings: "ServerSettings") -> dict:
     return {"backend": backend, "ready": ready, "login": login,
             "sdk": importlib.util.find_spec("anthropic") is not None,
             "api_key_env": "ANTHROPIC_API_KEY" in os.environ, "model": DEFAULT_MODEL, "efforts": list(EFFORTS),
-            "refine_default": settings.claude_refine}
+            "refine_default": settings.claude_refine, "assist_max_bars": MAX_BARS}
 
 
 def refinement_view(job: Job) -> dict | None:
@@ -680,26 +693,93 @@ def create_app(settings: ServerSettings | None = None) -> FastAPI:
         sid = jobs.store_score(job, score)
         return _score_view(job, sid, score, sid)
 
-    @app.post("/api/jobs/{jid}/scores/{sid}/edit")
-    def edit(jid: str, sid: str, body: EditBody, request: Request) -> dict:
-        """``ops`` is the whole edit list from the built score ``sid`` (undo = send a shorter list)."""
+    def _edited_score(job: Job, sid: str, ops: list):
+        """The built score ``sid`` with the edit list ``ops`` applied (the built score itself when empty)."""
         from ..score.edit import EditError, apply_edits
 
-        job = _done_job(request, jid)
         base = job.scores.get(sid)
         if base is None or base.edits:
             _error(404, "編集元の楽譜が見つかりません（もう一度「楽譜を作成」してください）")
-        if not body.ops:
-            return _score_view(job, sid, base, sid)
+        if not ops:
+            return base
         origin, start = base, 0
         prev = job.scores.get(job.edited.get(sid, ""))
-        if prev is not None and prev.edits == body.ops[:len(prev.edits)]:
+        if prev is not None and prev.edits == ops[:len(prev.edits)]:
             origin, start = prev, len(prev.edits)  # only the new operations need applying
         try:
-            score = apply_edits(origin, body.ops, start=start)
+            return apply_edits(origin, ops, start=start)
         except EditError as e:
             _error(400, str(e))
+
+    @app.post("/api/jobs/{jid}/scores/{sid}/edit")
+    def edit(jid: str, sid: str, body: EditBody, request: Request) -> dict:
+        """``ops`` is the whole edit list from the built score ``sid`` (undo = send a shorter list)."""
+        job = _done_job(request, jid)
+        score = _edited_score(job, sid, body.ops)
+        if not body.ops:
+            return _score_view(job, sid, score, sid)
         return _score_view(job, jobs.store_score(job, score, base=sid), score, sid)
+
+    # ------------------------------------------------------------------ Claude in the score editor
+    def _claude_unavailable() -> str | None:
+        """Why Claude cannot be asked right now (None: it can)."""
+        from ..arrange.login import NO_CLI, NOT_SIGNED_IN, claude_backend, login_status
+
+        if settings.generator_factory is not None:  # tests: a fake generator stands in for Claude
+            return None
+        backend = claude_backend()
+        if backend == "off":
+            return "Claude は無効になっています（MSM_CLAUDE_BACKEND=off）"
+        if backend == "login":
+            st = login_status()
+            if not st["found"]:
+                return NO_CLI
+            if st["logged_in"] is False:
+                return NOT_SIGNED_IN
+        return None
+
+    @app.post("/api/jobs/{jid}/scores/{sid}/assist")
+    def start_assist(jid: str, sid: str, body: AssistBody, request: Request) -> dict:
+        """Ask Claude for edits that do what ``instruction`` says; poll ``/assists/{id}`` for the proposal."""
+        from ..arrange import ArrangeError
+        from ..arrange.assist import AssistOptions, AssistRequest, propose_edits
+
+        job = _done_job(request, jid)
+        score = _edited_score(job, sid, body.ops)
+        req = AssistRequest(body.instruction, list(dict.fromkeys(body.parts)), body.from_bar, body.to_bar)
+        try:
+            req.validate(score)
+        except ValueError as e:
+            _error(400, str(e))
+        problem = _claude_unavailable()
+        if problem:
+            _error(409, problem)
+        opts = AssistOptions(effort=body.effort)
+        task = jobs.new_assist(job, sid, len(body.ops))
+
+        def work(say) -> dict:
+            gen = settings.generator_factory(opts) if settings.generator_factory else None
+            return propose_edits(score, req, opts, generator=gen, progress=say).to_dict()
+
+        return jobs.run_assist(job, task, work, (ArrangeError,)).view()
+
+    def _assist(request: Request, jid: str, aid: str):
+        task = _job(request, jid).assists.get(aid)
+        if task is None:
+            _error(404, "Claude への依頼が見つかりません")
+        return task
+
+    @app.get("/api/jobs/{jid}/assists/{aid}")
+    def get_assist(jid: str, aid: str, request: Request) -> dict:
+        return _assist(request, jid, aid).view()
+
+    @app.post("/api/jobs/{jid}/assists/{aid}/cancel")
+    def cancel_assist(jid: str, aid: str, request: Request) -> dict:
+        task = _assist(request, jid, aid)
+        if task.state == "running":
+            task.cancel_requested = True
+            task.message = "中止しています…"
+        return task.view()
 
     @app.get("/api/jobs/{jid}/scores/{sid}/{fmt}")
     def download_score(jid: str, sid: str, fmt: str, request: Request) -> Response:

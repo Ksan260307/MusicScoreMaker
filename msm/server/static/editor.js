@@ -5,6 +5,10 @@
  * draws: the server snaps notes to the notation grid, fingers new TAB notes and keeps voices
  * valid. While a request is on its way, the roll shows the change at once (a local preview).
  * Undo / redo drop or restore whole gestures (a drag of three notes is one step).
+ *
+ * "Claude に頼む" (options.assist): an instruction in words goes to the server with the edit list;
+ * Claude's answer comes back as a list of changes (each with its edit operations). The user picks
+ * the ones to keep and they are added as one gesture, so a single undo takes them back.
  */
 (function (global) {
   "use strict";
@@ -24,6 +28,9 @@
   const CHORD_LANE = 22;
   const HEAD = RULER + CHORD_LANE;
   const EDGE = 6;  // px at a note's right end that resize it
+  const EFFORTS = [{ value: "low", label: "速い" }, { value: "medium", label: "ふつう" }, { value: "high", label: "じっくり" }];
+  const ASSIST_EXAMPLES = "例: 9〜16 小節のメロディを弾きやすく／ベースを 8 分音符で刻むように／Am のところを Am7 に／"
+    + "8 小節目のドラムにフィルインを入れて";
 
   function noteName(p, flats) {
     return (flats ? FLATS : SHARPS)[((p % 12) + 12) % 12] + (Math.floor(p / 12) - 1);
@@ -133,6 +140,21 @@
     }
   }
 
+  /** The edit operations of the changes the user kept (in Claude's order; refused changes have none). */
+  function proposalOps(changes, checked) {
+    const out = [];
+    (changes || []).forEach((c, i) => { if (c.applied && checked.has(i)) out.push(...(c.ops || [])); });
+    return out;
+  }
+
+  /** Bars [first, last] the notes cover (1-based). */
+  function barsOf(m, notes) {
+    if (!notes.length) return null;
+    const first = Math.min(...notes.map((n) => n.tick));
+    const last = Math.max(...notes.map((n) => n.tick));
+    return [Math.floor(first / m.ticks_per_bar) + 1, Math.floor(last / m.ticks_per_bar) + 1];
+  }
+
   // ------------------------------------------------------------------------- sound check
   let audio = null;
   function blip(pitch, drum) {
@@ -197,6 +219,8 @@
     /**
      * options.model: the server's editor view; options.apply(ops) -> Promise<view> (throws on a rejected edit);
      * options.onChange(view): the accepted server view (re-render the score); options.ops: edits to start from.
+     * options.assist (optional, "Claude に頼む"): { access: {ok, text}, cost, maxBars, start(body) -> Promise<task>,
+     * poll(id) -> Promise<task>, cancel(id) -> Promise<task> } (a task: {id, state, message, error, proposal}).
      */
     constructor(root, options) {
       this.root = root;
@@ -214,6 +238,10 @@
       this.dirty = false;
       this.message = "";
       this.error = "";
+      this.destroyed = false;
+      this.assistOpen = false;
+      this.assistState = { instruction: "", part: "", from: "", to: "", effort: "medium", task: null, proposal: null,
+        checked: new Set(), sentOps: null, error: "", notice: "" };
       const parts = this.editableParts();
       this.partId = parts.length ? parts[0].id : null;
       this.voiceNumber = parts.length ? parts[0].voices[0].number : null;
@@ -245,6 +273,7 @@
     build() {
       this.root.classList.add("score-editor");
       this.toolbar = el("div", { class: "ed-row ed-toolbar" });
+      this.assistBox = el("div", { class: "ed-assist", hidden: true, role: "region", "aria-label": "Claude に頼む" });
       this.songRow = el("div", { class: "ed-row ed-song" });
       this.scroller = el("div", { class: "ed-roll", tabindex: "0", "aria-label": "ピアノロール（音符の編集）" });
       this.spacer = el("div", { class: "ed-spacer" });
@@ -256,7 +285,8 @@
         "ダブルクリックで音符を追加・ドラッグで移動・右端のドラッグで長さを変更・Delete で削除。",
         "↑↓ で半音（Shift でオクターブ）、←→ でグリッド分移動、Ctrl+Z / Ctrl+Y で元に戻す / やり直し。",
         "上の「コード」欄をクリックするとコードを変更できます。編集は MusicXML・MIDI・JSON のダウンロードにも反映されます。");
-      this.root.replaceChildren(this.toolbar, this.songRow, this.scroller, this.inspector, this.status, this.help);
+      this.root.replaceChildren(this.toolbar, this.assistBox, this.songRow, this.scroller, this.inspector, this.status,
+        this.help);
 
       this.scroller.addEventListener("scroll", () => this.draw());
       this.canvas.addEventListener("pointerdown", (e) => this.onDown(e));
@@ -309,6 +339,10 @@
       const sound = el("input", { type: "checkbox", checked: this.sound });
       sound.addEventListener("change", () => { this.sound = sound.checked; });
       kids.push(el("label", { class: "ed-sound" }, sound, "音を確認"));
+      if (this.opts.assist) {
+        kids.push(el("button", { type: "button", class: this.assistOpen ? "ghost ed-assist-toggle on" : "ghost ed-assist-toggle",
+          "aria-expanded": String(this.assistOpen), onclick: () => this.toggleAssist() }, "✨ Claude に頼む"));
+      }
       kids.push(el("span", { class: "ed-spacer-flex" }));
       kids.push(el("button", { type: "button", class: "ghost", disabled: !this.groups.length, onclick: () => this.undo(),
         title: "元に戻す（Ctrl+Z）" }, "↶ 元に戻す"));
@@ -1052,7 +1086,212 @@
       return true;
     }
 
+    // -- Claude に頼む -----------------------------------------------------------
+    toggleAssist(on) {
+      this.assistOpen = on == null ? !this.assistOpen : !!on;
+      this.renderToolbar();
+      this.renderAssist();
+      if (this.assistOpen && this.assistText) this.assistText.focus();
+    }
+
+    /** The request form (built when the panel opens; typing does not re-render it) and its results. */
+    renderAssist() {
+      const asst = this.opts.assist;
+      this.assistBox.hidden = !this.assistOpen || !asst;
+      if (!this.assistOpen || !asst) return;
+      const a = this.assistState;
+      const m = this.model;
+      const access = asst.access || { ok: true, text: "" };
+      const ta = el("textarea", { rows: "3", maxlength: "1000", class: "ed-assist-text", placeholder: ASSIST_EXAMPLES,
+        "aria-label": "Claude への指示", value: a.instruction });
+      ta.addEventListener("input", () => { a.instruction = ta.value; this.renderAssistOut(); });
+      ta.addEventListener("keydown", (e) => {
+        if ((e.ctrlKey || e.metaKey) && e.key === "Enter") { e.preventDefault(); this.askClaude(); }
+      });
+      this.assistText = ta;
+      const partSel = select([{ value: "", label: "すべてのパート" }].concat(m.parts.map((p) => ({ value: p.id, label: p.name }))),
+        a.part, (v) => { a.part = v; });
+      const bar = (key, placeholder) => {
+        const input = el("input", { type: "number", min: "1", max: String(m.measure_count), step: "1", placeholder,
+          value: a[key], class: "ed-bar", "aria-label": key === "from" ? "始めの小節" : "終わりの小節" });
+        input.addEventListener("change", () => { a[key] = input.value; this.renderAssistOut(); });
+        return input;
+      };
+      const from = bar("from", "1");
+      const to = bar("to", String(m.measure_count));
+      const fromSelection = el("button", { type: "button", class: "ghost", title: "ピアノロールで選んだ音符の小節とパートにする",
+        onclick: () => {
+          const bars = barsOf(m, this.selectedNotes());
+          if (!bars) { a.error = "ピアノロールで音符を選んでから押してください"; this.renderAssistOut(); return; }
+          [a.from, a.to] = bars.map(String);
+          from.value = a.from;
+          to.value = a.to;
+          if (this.partId) { a.part = this.partId; partSel.value = this.partId; }
+          a.error = "";
+          this.renderAssistOut();
+        } }, "選択中の音符から");
+      this.assistAskBtn = el("button", { type: "button", class: "primary", onclick: () => this.askClaude() }, "Claude に頼む");
+      this.assistOut = el("div", { class: "ed-assist-out", "aria-live": "polite" });
+      this.assistBox.replaceChildren(
+        el("div", { class: "ed-assist-head" }, el("strong", {}, "Claude に頼む"),
+          el("span", { class: "muted small" }, "やりたいことを言葉で伝えると、Claude が楽譜の変更を提案します。内容を確かめてから適用できます。")),
+        ta,
+        el("div", { class: "ed-row" },
+          el("label", {}, "変えるパート ", partSel),
+          el("label", {}, "小節 ", from, "〜", to), fromSelection,
+          el("label", {}, "考える深さ ", select(EFFORTS, a.effort, (v) => { a.effort = v; })),
+          el("span", { class: "ed-spacer-flex" }), this.assistAskBtn),
+        el("p", { class: access.ok ? "hint small ed-assist-note" : "error small ed-assist-note" }, access.ok
+          ? `${asst.cost ? asst.cost + "。" : ""}送るのは楽譜の音符・コードと指示だけです（Ctrl+Enter でも頼めます）。`
+          : access.text),
+        this.assistOut);
+      this.renderAssistOut();
+    }
+
+    assistRange() {
+      const a = this.assistState;
+      const n = this.model.measure_count;
+      const from = a.from ? Number(a.from) : 1;
+      const to = a.to ? Number(a.to) : n;
+      return { from, to, given: !!(a.from || a.to) };
+    }
+
+    renderAssistOut() {
+      if (!this.assistOut || this.assistBox.hidden) return;
+      const a = this.assistState;
+      const asst = this.opts.assist;
+      const access = asst.access || { ok: true };
+      const running = !!(a.task && a.task.state === "running");
+      this.assistAskBtn.disabled = running || !access.ok || !a.instruction.trim();
+      const out = [];
+      const r = this.assistRange();
+      const max = asst.maxBars || 64;
+      if (r.from > r.to) out.push(el("p", { class: "error small" }, "小節の範囲が逆です（始め ≦ 終わり）"));
+      else if (r.to - r.from + 1 > max) {
+        out.push(el("p", { class: "hint small" }, `Claude が一度に見られるのは ${max} 小節までです。`
+          + `${r.from}〜${r.from + max - 1} 小節を送ります（ほかの小節は小節の範囲を指定して頼んでください）。`));
+      }
+      this.assistWaitMsg = null;
+      if (running) {
+        this.assistWaitMsg = el("span", {}, a.task.message || "Claude が考えています…");
+        out.push(el("div", { class: "ed-assist-wait" }, el("span", { class: "ed-spinner", "aria-hidden": "true" }),
+          this.assistWaitMsg,
+          a.task.id ? el("button", { type: "button", class: "ghost", onclick: () => this.cancelAssist() }, "中止") : null));
+      }
+      if (a.error) out.push(el("p", { class: "error" }, a.error));
+      if (a.notice) out.push(el("p", { class: "ed-assist-notice" }, a.notice));
+      const p = a.proposal;
+      if (p) {
+        out.push(el("p", { class: "ed-assist-summary" }, el("strong", {}, "Claude: "), p.summary || "（説明はありません）"));
+        if (p.truncated) {
+          out.push(el("p", { class: "hint small" }, `Claude が見たのは ${p.window[0]}〜${p.window[1]} 小節だけです。`));
+        }
+        if (!p.changes.length) {
+          out.push(el("p", { class: "hint" }, "変更の提案はありませんでした。指示を変えてもう一度頼めます。"));
+        } else {
+          const list = el("ul", { class: "ed-assist-list" });
+          p.changes.forEach((c, i) => {
+            const box = el("input", { type: "checkbox", checked: c.applied && a.checked.has(i), disabled: !c.applied });
+            box.addEventListener("change", () => {
+              if (box.checked) a.checked.add(i); else a.checked.delete(i);
+              this.renderAssistOut();
+            });
+            list.append(el("li", { class: c.applied ? "" : "skipped" }, el("label", {}, box,
+              el("span", {}, el("strong", {}, c.label),
+                c.reason ? el("span", { class: "muted" }, ` — ${c.reason}`) : null,
+                c.note ? el("span", { class: "ed-assist-skip" }, c.applied ? ` （${c.note}）` : ` （適用できません: ${c.note}）`) : null))));
+          });
+          out.push(list);
+          const ops = proposalOps(p.changes, a.checked);
+          out.push(el("div", { class: "ed-assist-actions" },
+            el("button", { type: "button", class: "primary", disabled: !ops.length, onclick: () => this.applyProposal() },
+              "選んだ変更を適用"),
+            el("button", { type: "button", class: "ghost", onclick: () => { a.proposal = null; a.notice = ""; this.renderAssistOut(); } },
+              "破棄"),
+            el("span", { class: "muted small" }, "適用した変更は「↶ 元に戻す」1 回でまとめて取り消せます。")));
+        }
+      }
+      this.assistOut.replaceChildren(...out);
+    }
+
+    async askClaude() {
+      const a = this.assistState;
+      const asst = this.opts.assist;
+      if (!asst || (a.task && a.task.state === "running")) return;
+      const instruction = a.instruction.trim();
+      if (!instruction) return;
+      const r = this.assistRange();
+      const ops = this.ops.slice();
+      const body = { instruction, ops, parts: a.part ? [a.part] : [], from_bar: a.from ? r.from : null,
+        to_bar: a.to ? r.to : null, effort: a.effort };
+      Object.assign(a, { error: "", notice: "", proposal: null, sentOps: JSON.stringify(ops),
+        task: { state: "running", message: "Claude に依頼しています…" } });
+      this.renderAssistOut();
+      try {
+        let t = await asst.start(body);
+        let shown = null;  // the task id whose waiting line is on screen
+        while (!this.destroyed) {
+          a.task = t;
+          if (t.state === "running" && shown === t.id && this.assistWaitMsg && this.assistWaitMsg.isConnected) {
+            this.assistWaitMsg.textContent = t.message || "Claude が考えています…";  // keep the 中止 button in place
+          } else {
+            this.renderAssistOut();
+            shown = t.id;
+          }
+          if (t.state !== "running") break;
+          await new Promise((res) => setTimeout(res, asst.interval || 1000));
+          if (this.destroyed) return;
+          t = await asst.poll(t.id);
+        }
+        if (t.state === "done" && t.proposal) {
+          a.proposal = t.proposal;
+          a.checked = new Set(t.proposal.changes.map((c, i) => (c.applied ? i : -1)).filter((i) => i >= 0));
+        } else if (t.state === "failed") {
+          a.error = `Claude に頼めませんでした: ${t.error || "原因不明のエラー"}`;
+        } else if (t.state === "cancelled") {
+          a.notice = "中止しました。";
+        }
+      } catch (err) {
+        a.error = String((err && err.message) || err);
+      } finally {
+        if (a.task && a.task.state === "running") a.task = null;
+        if (!this.destroyed) this.renderAssistOut();
+      }
+    }
+
+    async cancelAssist() {
+      const a = this.assistState;
+      const t = a.task;
+      if (!t || !t.id || t.state !== "running") return;
+      try { a.task = await this.opts.assist.cancel(t.id); } catch (err) { /* the poll reports the state */ }
+      if (this.assistWaitMsg && this.assistWaitMsg.isConnected && a.task.state === "running") {
+        this.assistWaitMsg.textContent = a.task.message || "中止しています…";
+      } else {
+        this.renderAssistOut();
+      }
+    }
+
+    applyProposal() {
+      const a = this.assistState;
+      const p = a.proposal;
+      if (!p) return;
+      const ops = proposalOps(p.changes, a.checked);
+      if (!ops.length) return;
+      const n = p.changes.filter((c, i) => c.applied && a.checked.has(i)).length;
+      const stale = JSON.stringify(this.ops) !== a.sentOps;
+      this.commit(ops);
+      a.proposal = null;
+      a.notice = `Claude の変更 ${n} 件を適用しました。「↶ 元に戻す」でまとめて取り消せます。`
+        + (stale ? "（頼んだあとに楽譜を編集したため、当てはまらない変更があるかもしれません）" : "");
+      this.renderAssistOut();
+    }
+
     destroy() {
+      this.destroyed = true;
+      const t = this.assistState.task;
+      if (t && t.id && t.state === "running" && this.opts.assist) {
+        Promise.resolve(this.opts.assist.cancel(t.id)).catch(() => {});
+      }
       this.resizeObserver.disconnect();
       this.root.replaceChildren();
       this.root.classList.remove("score-editor");
@@ -1061,5 +1300,6 @@
 
   function mount(root, options) { return new Editor(root, options); }
 
-  global.MsmEditor = { mount, Editor, _internal: { noteName, gridOptions, lengthOptions, localApply, notesOf, where } };
+  global.MsmEditor = { mount, Editor, _internal: { noteName, gridOptions, lengthOptions, localApply, notesOf, where,
+    proposalOps, barsOf } };
 })(typeof window !== "undefined" ? window : globalThis);

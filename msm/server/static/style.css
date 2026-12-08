@@ -293,6 +293,32 @@ dialog::backdrop { background: rgba(10, 12, 20, .45); }
 .score-editor .ed-status.error { color: var(--danger); }
 .score-editor .ed-help { margin: 0; font-size: .8rem; }
 .score-editor .small { font-size: .8rem; }
+.score-editor .ed-assist-toggle.on { background: var(--primary-soft); border-color: var(--primary); }
+.score-editor .ed-assist { display: grid; gap: .45rem; border: 1px solid var(--primary); border-radius: 8px;
+  padding: .6rem .7rem; background: var(--primary-soft); }
+.score-editor .ed-assist[hidden] { display: none; }
+.score-editor .ed-assist-head { display: flex; gap: .3rem .6rem; align-items: baseline; flex-wrap: wrap; }
+.score-editor .ed-assist-text { width: 100%; box-sizing: border-box; font: inherit; min-height: 4.2rem;
+  background: var(--card); color: var(--text); }
+.score-editor .ed-bar { width: 4.2rem; }
+.score-editor .ed-assist-note, .score-editor .ed-assist-out p { margin: 0; }
+.score-editor .ed-assist-out { display: grid; gap: .4rem; }
+.score-editor .ed-assist-out:empty { display: none; }
+.score-editor .ed-assist-wait { display: flex; align-items: center; gap: .5rem; font-size: .9rem; }
+.score-editor .ed-spinner { width: .9rem; height: .9rem; border: 2px solid var(--line); border-top-color: var(--primary);
+  border-radius: 50%; animation: ed-spin .9s linear infinite; flex: none; }
+@keyframes ed-spin { to { transform: rotate(360deg); } }
+@media (prefers-reduced-motion: reduce) { .score-editor .ed-spinner { animation-duration: 3s; } }
+.score-editor .ed-assist-summary { font-size: .92rem; }
+.score-editor .ed-assist-list { list-style: none; margin: 0; padding: .4rem .5rem; display: grid; gap: .3rem;
+  font-size: .88rem; background: var(--card); border: 1px solid var(--line); border-radius: 6px; max-height: 16rem;
+  overflow: auto; }
+.score-editor .ed-assist-list label { white-space: normal; align-items: flex-start; display: flex; gap: .45rem; }
+.score-editor .ed-assist-list input { width: auto; flex: none; margin-top: .2rem; }
+.score-editor .ed-assist-list li.skipped { color: var(--muted); }
+.score-editor .ed-assist-skip { color: var(--danger); font-size: .8rem; }
+.score-editor .ed-assist-actions { display: flex; gap: .5rem; flex-wrap: wrap; align-items: center; }
+.score-editor .ed-assist-notice { color: var(--ok); font-size: .88rem; }
 .ed-chord-popup { position: absolute; z-index: 6; width: 250px; background: var(--card); border: 1px solid var(--line);
   border-radius: 10px; padding: .6rem; box-shadow: 0 6px 24px rgba(0, 0, 0, .18); display: grid; gap: .45rem; }
 .ed-chord-popup .ed-chord-title { font-size: .85rem; }

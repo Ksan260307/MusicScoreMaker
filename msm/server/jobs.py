@@ -4,6 +4,9 @@ A job owns a work directory (the uploaded file, built scores). Finished jobs kee
 :class:`AnalysisResult` in memory; the oldest finished jobs are dropped beyond ``max_jobs``.
 Cancelling works through the progress callback, which raises :class:`JobCancelled` at the next
 progress report of the analysis or of the arrangement stream.
+
+Claude's edit proposals for the score editor are small tasks of a job (:class:`AssistTask`): they run
+on their own thread (not behind an analysis in the pool) and are polled and cancelled the same way.
 """
 
 from __future__ import annotations
@@ -19,6 +22,7 @@ from pathlib import Path
 from typing import Any, Callable
 
 STATUSES = ("queued", "running", "done", "error", "cancelled")
+MAX_ASSISTS = 4  # Claude edit proposals kept per job (the newest)
 MARKER = ".msm-job"  # marks folders this manager created (and may delete)
 JOB_ID = re.compile(r"^[0-9a-f]{12}$")
 
@@ -50,6 +54,7 @@ class Job:
     cancel_requested: bool = False
     unrefined: Any = None  # the analysis before Claude's touch-up (result is the touched-up one while it is used)
     refine: dict = field(default_factory=dict)  # touch-up state: {"state": applied|original|failed|skipped, ...}
+    assists: dict[str, "AssistTask"] = field(default_factory=dict)  # Claude's edit proposals (newest last)
 
     @property
     def active(self) -> bool:
@@ -59,6 +64,25 @@ class Job:
         return {"id": self.id, "kind": self.kind, "title": self.title, "status": self.status,
                 "message": self.message, "progress": round(self.progress, 4), "created": self.created,
                 "finished": self.finished, "error": self.error, "parent": self.parent}
+
+
+@dataclass
+class AssistTask:
+    """Claude's proposal of edits to a score (the editor's "Claude に頼む")."""
+
+    id: str
+    score: str  # the built score the proposal is for
+    base_ops: int  # length of the edit list the proposal was made on
+    state: str = "running"  # running | done | failed | cancelled
+    message: str = "Claude に依頼しています…"
+    error: str | None = None
+    proposal: dict | None = None
+    cancel_requested: bool = False
+    created: float = field(default_factory=time.time)
+
+    def view(self) -> dict:
+        return {"id": self.id, "score": self.score, "base_ops": self.base_ops, "state": self.state,
+                "message": self.message, "error": self.error, "proposal": self.proposal}
 
 
 class JobManager:
@@ -208,6 +232,48 @@ class JobManager:
         else:
             self._pool.submit(task)
         return job
+
+    def new_assist(self, job: Job, score: str, base_ops: int) -> AssistTask:
+        """A new edit proposal of a job; one runs at a time (a running one is cancelled)."""
+        task = AssistTask(uuid.uuid4().hex[:10], score, base_ops)
+        with self._lock:
+            for t in job.assists.values():
+                if t.state == "running":
+                    t.cancel_requested = True
+            job.assists[task.id] = task
+            while len(job.assists) > MAX_ASSISTS:
+                del job.assists[next(iter(job.assists))]
+        return task
+
+    def run_assist(self, job: Job, task: AssistTask, work: Callable[[Callable[[str], None]], dict],
+                   errors: tuple[type[BaseException], ...] = ()) -> AssistTask:
+        """Run ``work(say)`` on its own thread; its result is the proposal. ``say`` raises when cancelled."""
+        def say(message: str) -> None:
+            if task.cancel_requested or job.cancel_requested:
+                raise JobCancelled()
+            task.message = message
+
+        def run() -> None:
+            try:
+                proposal = work(say)
+            except JobCancelled:
+                task.state, task.message = "cancelled", "中止しました"
+            except errors as e:  # noqa: B030 - tuple of exception types
+                task.state, task.error, task.message = "failed", str(e) or e.__class__.__name__, "失敗しました"
+            except Exception as e:  # noqa: BLE001 - unexpected: report, never crash the thread
+                task.state, task.message = "failed", "失敗しました"
+                task.error = f"予期しないエラーが発生しました（{e.__class__.__name__}: {e}）"
+            else:
+                if task.cancel_requested:
+                    task.state, task.message = "cancelled", "中止しました"
+                else:
+                    task.proposal, task.state, task.message = proposal, "done", "完了"
+
+        if self.inline:
+            run()
+        else:
+            threading.Thread(target=run, name="msm-assist", daemon=True).start()
+        return task
 
     def finish(self, job: Job, message: str = "完了") -> Job:
         """Mark a job that needed no background work (an uploaded result) as done."""

@@ -74,3 +74,30 @@ def test_editor_helpers_and_local_preview(tmp_path):
         server = apply_edits(score, ops)
         want = [[[[e[0], e[1], e[2]] for e in v["events"]] for v in p["voices"]] for p in editor_view(server)["parts"]]
         assert preview == want, ops
+
+
+ASSIST_RUNNER = r"""
+const fs = require("fs");
+require(process.argv[2]);
+const I = MsmEditor._internal;
+const job = JSON.parse(fs.readFileSync(0, "utf8"));
+const out = { ops: job.picks.map((p) => I.proposalOps(job.changes, new Set(p))),
+              bars: [I.barsOf({ ticks_per_bar: 48 }, job.notes), I.barsOf({ ticks_per_bar: 48 }, [])] };
+process.stdout.write(JSON.stringify(out));
+"""
+
+
+def test_claude_proposal_helpers(tmp_path):
+    """The ops of the changes the user keeps (refused ones have none) and the bars of the selected notes."""
+    script = tmp_path / "run_assist.js"
+    script.write_text(ASSIST_RUNNER, encoding="utf-8")
+    a, b, c = ({"op": "set_key", "key": "D"},), ({"op": "set_meta", "tempo": 90}, {"op": "set_meta", "title": "x"}), ()
+    changes = [{"applied": True, "ops": list(a)}, {"applied": True, "ops": list(b)}, {"applied": False, "ops": list(c)}]
+    payload = {"changes": changes, "picks": [[0, 1, 2], [1], [2], []],
+               "notes": [{"tick": 50}, {"tick": 191}, {"tick": 96}]}
+    r = subprocess.run([NODE, str(script), str(EDITOR)], input=json.dumps(payload), capture_output=True, text=True,
+                       encoding="utf-8", timeout=60)
+    assert r.returncode == 0, r.stderr
+    out = json.loads(r.stdout)
+    assert out["ops"] == [list(a) + list(b), list(b), [], []]
+    assert out["bars"] == [[2, 4], None]

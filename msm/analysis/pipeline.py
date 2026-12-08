@@ -31,7 +31,7 @@ from ..model import ChordSegment, NoteEvent, QChord, SourceStats, SourceTrack
 from ..theory import Key, TimeSignature
 from .drums import DrumParams, transcribe_drums
 from .features import SR, AudioFeatures
-from .grid import TICKS_PER_QUARTER, BeatGrid
+from .grid import TICKS_PER_QUARTER, BeatGrid, complete_beats
 from .parts import PartSuggestion, suggest_parts
 from .quantize import QuantizeParams, quantize_chords, quantize_drums, quantize_notes
 from .rhythm import RhythmResult, analyze_rhythm, refine_downbeat
@@ -445,7 +445,9 @@ def analyze_audio(audio: Audio, options: AnalysisOptions | None = None, progress
     prog.start("tonal", "調とコードを解析しています")
     key, key_res, chords = analyze_tonal(mix, stems, present, sep.engine, tracks, grid, opts)
 
-    # --- bar lines again, now that the notes, drums and chords are known
+    # --- the beat level and the bar lines again, now that the notes, drums and chords are known
+    if not opts.bpm:
+        grid = refine_tempo_level(grid, tracks)
     grid = refine_bar_lines(feats_mix, grid, tracks, chords)
 
     # --- quantization
@@ -590,6 +592,53 @@ def refine_bar_lines(feats: AudioFeatures, grid: BeatGrid, tracks: list[SourceTr
     if downbeat % grid.beats_per_bar == grid.downbeat_index % grid.beats_per_bar:
         return grid
     return grid.with_meter(grid.time_signature, downbeat)
+
+
+# A snare on only one beat in four, always in the same place, at a fast tempo: the beats are eighth notes, and
+# the backbeat (snare on 2 and 4) falls on every other beat of the real tempo. Halving then fixes a double-tempo
+# reading. Groove / BabySlakh (drums transcribed from the mix): tempo right 6 / 6 / 2 more, 1 / 0 / 0 fewer in the
+# first 120 Groove takes / the 100 added later / BabySlakh. A lower tempo bound (140) also halved fast
+# half-time grooves whose click is the fast tempo (6 more wrong in the first 120).
+HALVE_MIN_BPM = 150.0
+HALVE_MAX_SNARE_RATE = 0.35  # share of beats with a snare on it
+HALVE_MIN_SLOT_SHARE = 0.6  # share of those snares in the same one of four beats
+HALVE_MIN_SNARES = 6
+
+
+def _beats_hit(beat_times: np.ndarray, times, tol: float = 0.15) -> np.ndarray:
+    """Indices of the beats that ``times`` fall on (within ``tol`` of a beat period), one entry per event."""
+    bt = beat_times
+    times = np.asarray(times, dtype=float)
+    times = times[(times > bt[0]) & (times < bt[-1])]
+    j = np.clip(np.searchsorted(bt, times) - 1, 0, bt.size - 2)
+    pos = (times - bt[j]) / (bt[j + 1] - bt[j])
+    on = (pos < tol) | (pos > 1 - tol)
+    return j[on] + np.round(pos[on]).astype(int)
+
+
+def refine_tempo_level(grid: BeatGrid, tracks: list[SourceTrack]) -> BeatGrid:
+    """Half the beat rate if the snare says the beats are eighth notes (see HALVE_*); else ``grid``.
+
+    Of the two halves, the one the kicks and snares fall on is kept (the snare's own slot picked the off-beat
+    half in 3 of 17 halved takes; kick and snare together in none).
+    """
+    ts = grid.time_signature
+    if grid.beats_per_bar not in (2, 4) or ts.is_compound or ts.denominator != 4 or grid.tempo < HALVE_MIN_BPM:
+        return grid
+    bt = grid.beat_times
+    hits = [h for t in tracks if t.kind == "drums" for h in t.drum_hits]
+    snare = np.unique(_beats_hit(bt, [h.time for h in hits if h.instrument == "snare"]))
+    if snare.size < HALVE_MIN_SNARES or snare.size / (bt.size - 1) > HALVE_MAX_SNARE_RATE:
+        return grid
+    if max(np.mean(snare % 4 == r) for r in range(4)) < HALVE_MIN_SLOT_SHARE:
+        return grid
+    both = _beats_hit(bt, [h.time for h in hits if h.instrument in ("kick", "snare")])
+    keep = bt[int(np.sum(both % 2 == 1) > np.sum(both % 2 == 0))::2]
+    if keep.size < 3:
+        return grid
+    beats = complete_beats(keep, grid.duration)
+    head = int(np.searchsorted(beats, keep[0] - 1e-9))
+    return BeatGrid(beats, grid.beats_per_bar, head, ts, grid.duration)  # bar lines: refine_bar_lines
 
 
 def _first_event_time(tracks: list[SourceTrack]) -> float | None:

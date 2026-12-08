@@ -73,7 +73,9 @@ def evaluate(job: tuple[str, str, str, ed.Item]) -> dict | None:
     if stage == "rhythm":
         feats = AudioFeatures(mix, SR)
         grid = analyze_rhythm(feats).grid
-        # the second bar-line pass uses the run's notes, drums and chords, as the pipeline does
+        # the beat level and the second bar-line pass use the run's notes, drums and chords, as the pipeline does
+        if not (result.options or {}).get("bpm"):
+            grid = pl.refine_tempo_level(grid, result.tracks)
         grid = pl.refine_bar_lines(feats, grid, result.tracks, result.chords)
         first = pl._first_event_time(result.tracks)
         if first is not None:

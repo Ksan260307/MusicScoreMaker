@@ -88,7 +88,9 @@ PROGRESSIONS = [
     # id, SongSpec kwargs, min majmin accuracy
     ("C-G-Am-F", dict(key=Key(0, "major"), chords=["C", "G", "Am", "F"]), 0.95),
     ("Am-Dm-E-Am", dict(key=Key(9, "minor"), chords=["Am", "Dm", "E", "Am"]), 0.9),
-    ("G-Em-C-D7 arp", dict(key=Key(7, "major"), chords=["G", "Em", "C", "D7"], comp="arp"), 0.85),
+    # the melody holds B over the second half of each D7 bar, so that half sounds as Bm7/D; the beat where B
+    # enters (half F#, half B) goes either way with a few ms of beat timing (0.84 / 0.87)
+    ("G-Em-C-D7 arp", dict(key=Key(7, "major"), chords=["G", "Em", "C", "D7"], comp="arp"), 0.82),
     ("Dm-Bb-C-A7 strum", dict(key=Key(2, "minor"), chords=["Dm", "Bb", "C", "A7"], comp="strum"), 0.95),
     ("Eb jazz 7ths", dict(key=Key(3, "major"), chords=["Eb", "Cm7", "Abmaj7", "Bb7"]), 0.95),
     ("E +30 cents", dict(key=Key(4, "major"), chords=["E", "C#m", "A", "B"], tuning_cents=30), 0.95),

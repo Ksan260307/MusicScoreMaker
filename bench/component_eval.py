@@ -38,10 +38,11 @@ KEYS = {
 }
 
 
-def load_stems(separation: str, item_id: str) -> tuple[dict[str, np.ndarray], dict] | None:
+def load_stems(separation: str, item: ed.Item | str) -> tuple[dict[str, np.ndarray], dict] | None:
     import soundfile as sf
 
-    path = rv.STEM_CACHE / separation / f"{rv._safe(item_id)}.flac"
+    key = rv.stem_key(item) if isinstance(item, ed.Item) else rv._safe(item)
+    path = rv.STEM_CACHE / separation / f"{key}.flac"
     meta_path = path.with_suffix(".json")
     if not path.exists() or not meta_path.exists():
         return None
@@ -57,7 +58,7 @@ def evaluate(job: tuple[str, str, str, ed.Item]) -> dict | None:
     from msm.analysis.rhythm import analyze_rhythm
 
     apath = Path(run_dir) / "analyses" / f"{rv._safe(item.id)}.json"
-    loaded = load_stems(separation, item.id)
+    loaded = load_stems(item.meta.get("separation") or separation, item)
     if not apath.exists() or loaded is None:
         return None
     stems, meta = loaded
@@ -70,8 +71,10 @@ def evaluate(job: tuple[str, str, str, ed.Item]) -> dict | None:
     stem_db = {k: pl._rms_db(v) for k, v in stems.items()}
     present = {k for k, v in stem_db.items() if v - mix_db > pl.SILENT_STEM_DB}
     if stage == "rhythm":
-        rhythm = analyze_rhythm(AudioFeatures(mix, SR))
-        grid = rhythm.grid
+        feats = AudioFeatures(mix, SR)
+        grid = analyze_rhythm(feats).grid
+        # the second bar-line pass uses the run's notes, drums and chords, as the pipeline does
+        grid = pl.refine_bar_lines(feats, grid, result.tracks, result.chords)
         first = pl._first_event_time(result.tracks)
         if first is not None:
             grid.trim_leading(first)
@@ -104,8 +107,9 @@ def main(argv: list[str] | None = None) -> int:
     run_dir = Path(args.run)
     recs_by_id = {r["id"]: r for r in rv.load_results(run_dir)}
     datasets = sorted({r["dataset"] for r in recs_by_id.values()})
-    items = [it for it in ed.all_items(datasets) if "analysis" in recs_by_id.get(it.id, {})
-             and (not args.match or args.match in it.id)]
+    ytlike = any((r.get("meta") or {}).get("ytlike") for r in recs_by_id.values())
+    items = [it for it in (ed.ytlike_items() if ytlike else ed.all_items(datasets))
+             if "analysis" in recs_by_id.get(it.id, {}) and (not args.match or args.match in it.id)]
     jobs = [(args.stage, str(run_dir), args.separation, it) for it in items]
     with ProcessPoolExecutor(max_workers=args.workers) as ex:
         recs = [r for r in ex.map(evaluate, jobs, chunksize=4) if r is not None]

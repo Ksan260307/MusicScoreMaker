@@ -28,12 +28,21 @@ from .features import HOP, SR, AudioFeatures
 @dataclass
 class TranscribeParams:
     onset_threshold: float = 0.5
-    frame_threshold: float = 0.3
+    frame_threshold: float = 0.3  # frame posterior that keeps a note sounding
     min_note_s: float = 0.058
     min_pitch: int = 21
     max_pitch: int = 108
-    melodia_trick: bool = True
+    melodia_trick: bool = True  # also take notes without a detected onset from the leftover frame energy
     energy_tol: int = 11
+
+
+# Polyphonic parts (accompaniment stems, an unseparated recording): notes without an onset are mostly
+# resonances and bleed there (note F: GuitarSet 77.1 -> 78.6 %, BabySlakh stems 36.0 -> 37.5 %). A melody
+# or bass line keeps them: soft attacks (organ, voice) often have no onset peak.
+HARMONY_PARAMS = TranscribeParams(melodia_trick=False)
+# An unseparated recording (a solo guitar) is clean enough for a stricter frame threshold
+# (GuitarSet 78.6 -> 79.9 %); separated stems are not (BabySlakh 37.5 -> 35.7 % at 0.4).
+SOLO_PARAMS = TranscribeParams(melodia_trick=False, frame_threshold=0.4)
 
 
 # ---------------------------------------------------------------------------

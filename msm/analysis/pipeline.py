@@ -34,12 +34,14 @@ from .features import SR, AudioFeatures
 from .grid import TICKS_PER_QUARTER, BeatGrid
 from .parts import PartSuggestion, suggest_parts
 from .quantize import QuantizeParams, quantize_chords, quantize_drums, quantize_notes
-from .rhythm import RhythmResult, analyze_rhythm
+from .rhythm import RhythmResult, analyze_rhythm, refine_downbeat
 from .separation import METHODS as SEPARATION_METHODS
 from .separation import STEM_LABELS, SeparationResult, separate
 from .tonal import (ChordParams, KeyResult, estimate_key, mean_polyphony, recognize_chords,
                     recognize_chords_from_notes)
 from .transcribe import (
+    HARMONY_PARAMS,
+    SOLO_PARAMS,
     MonoParams,
     TranscribeParams,
     available_engines,
@@ -365,9 +367,9 @@ def analyze_audio(audio: Audio, options: AnalysisOptions | None = None, progress
     tparams = TranscribeParams()
     engines_used: dict[str, str] = {}
 
-    def poly(y: np.ndarray, label: str, frac: float) -> tuple[list[NoteEvent], str]:
+    def poly(y: np.ndarray, label: str, frac: float, params: TranscribeParams | None = None) -> tuple[list[NoteEvent], str]:
         prog.update(f"{label}を採譜しています", frac)
-        notes, eng = transcribe_poly(y, SR, tparams, opts.transcription)
+        notes, eng = transcribe_poly(y, SR, params or tparams, opts.transcription)
         return notes, eng
 
     def mono_line(y: np.ndarray, label: str, frac: float, mode: str, rng: tuple[int, int]) -> tuple[list[NoteEvent], str]:
@@ -396,7 +398,7 @@ def analyze_audio(audio: Audio, options: AnalysisOptions | None = None, progress
     if sep.engine == "builtin-hpss":
         # the low-passed bass stem lacks the harmonics a pitch tracker needs: take the
         # lowest voice of the harmonic part instead (more accurate, one transcription pass)
-        notes, eng = poly(stems["harmonic"], "伴奏", 0.0)
+        notes, eng = poly(stems["harmonic"], "伴奏", 0.0, HARMONY_PARAMS)
         split_bass(_in_range(notes, 23, 108), eng, "other", STEM_LABELS["other"], stem_db.get("harmonic"))
     elif sep.engine != "none":
         if "vocals" in stems and "vocals" in present:
@@ -411,12 +413,12 @@ def analyze_audio(audio: Audio, options: AnalysisOptions | None = None, progress
                                      stem_db["bass"]))
         harmony_stems = [k for k in ("guitar", "piano", "other") if k in stems and k in present]
         for i, k in enumerate(harmony_stems):
-            notes, eng = poly(stems[k], STEM_LABELS[k], 0.5 + 0.4 * i / max(1, len(harmony_stems)))
+            notes, eng = poly(stems[k], STEM_LABELS[k], 0.5 + 0.4 * i / max(1, len(harmony_stems)), HARMONY_PARAMS)
             notes = _in_range(notes, 28, 108)
             if notes:
                 tracks.append(_track(k, "harmony", notes, STEM_LABELS[k], k, eng, duration, stem_db[k]))
     else:
-        notes, eng = poly(mix, "ミックス", 0.0)
+        notes, eng = poly(mix, "ミックス", 0.0, SOLO_PARAMS)
         split_bass(_in_range(notes, 23, 108), eng, "mix", "全体（ミックス）", mix_db, keep=True)
 
     # top line of the accompaniment as a melody candidate when there is no vocal line
@@ -442,6 +444,9 @@ def analyze_audio(audio: Audio, options: AnalysisOptions | None = None, progress
     # --- tonal
     prog.start("tonal", "調とコードを解析しています")
     key, key_res, chords = analyze_tonal(mix, stems, present, sep.engine, tracks, grid, opts)
+
+    # --- bar lines again, now that the notes, drums and chords are known
+    grid = refine_bar_lines(feats_mix, grid, tracks, chords)
 
     # --- quantization
     prog.start("quantize", "音符を拍に合わせています")
@@ -570,6 +575,21 @@ def _drum_active_ratio(hits, duration: float, window: float = 2.0) -> float:
     n_win = max(1, int(math.ceil(duration / window)))
     active = {min(n_win - 1, int(h.time // window)) for h in hits}
     return len(active) / n_win
+
+
+def refine_bar_lines(feats: AudioFeatures, grid: BeatGrid, tracks: list[SourceTrack],
+                     chords: list[ChordSegment]) -> BeatGrid:
+    """The grid with its bar lines re-placed from the audio plus the transcribed notes, drums and chords."""
+    hits = [h for t in tracks if t.kind == "drums" for h in t.drum_hits]
+    downbeat = refine_downbeat(
+        feats, grid,
+        low_note_onsets=[n.start for t in tracks if t.kind != "drums" for n in t.notes if n.pitch < 52],
+        kick_times=[h.time for h in hits if h.instrument == "kick"],
+        crash_times=[h.time for h in hits if h.instrument == "crash"],
+        chord_starts=[c.start for c in chords[1:]])
+    if downbeat % grid.beats_per_bar == grid.downbeat_index % grid.beats_per_bar:
+        return grid
+    return grid.with_meter(grid.time_signature, downbeat)
 
 
 def _first_event_time(tracks: list[SourceTrack]) -> float | None:

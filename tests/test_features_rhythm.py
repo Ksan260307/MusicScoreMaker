@@ -7,9 +7,12 @@ import numpy as np
 import pytest
 
 from msm.analysis.features import HOP, SR, AudioFeatures, peak_value_near, sync_segments
-from msm.analysis.rhythm import analyze_rhythm, bar_novelty, downbeat_phase
+from msm.analysis.grid import BeatGrid
+from msm.analysis.pipeline import refine_bar_lines
+from msm.analysis.rhythm import (analyze_rhythm, bar_novelty, downbeat_phase, refine_bpm, refine_downbeat,
+                                 tempo_curve, track_beats)
 from msm.evaluation import beat_f_measure, tempo_match
-from msm.model import NoteEvent
+from msm.model import ChordSegment, DrumHit, NoteEvent, SourceTrack
 from msm.synth import render_notes, tone
 from msm.theory import TimeSignature
 
@@ -267,6 +270,56 @@ class TestRhythmOptions:
         feats = AudioFeatures(make_song(tempo=100).mix)
         assert downbeat_phase(feats, np.arange(8) * 0.6, 1) == 0
         assert downbeat_phase(feats, np.array([0.5]), 4) == 0
+
+    def test_refine_downbeat_follows_kicks_and_chord_changes(self):
+        # even clicks on every beat: the audio alone does not say where bars start
+        beats = 0.25 + 0.5 * np.arange(16)
+        feats = AudioFeatures(_clicks(beats, duration=8.5))
+        grid = BeatGrid(beats, 4, 0, TimeSignature(4, 4), 8.5)
+        bars = beats[1::4]
+        idx = refine_downbeat(feats, grid, kick_times=bars, chord_starts=bars[1:])
+        assert idx % 4 == 1
+        # no events at all: falls back to the audio cues, and a one-beat bar keeps its grid
+        assert 0 <= refine_downbeat(feats, grid) < 4
+        one = BeatGrid(beats, 1, 0, TimeSignature(1, 4), 8.5)
+        assert refine_downbeat(feats, one, kick_times=bars) == 0
+
+    def test_refine_bar_lines_moves_measure_one(self):
+        beats = 0.25 + 0.5 * np.arange(16)
+        feats = AudioFeatures(_clicks(beats, duration=8.5))
+        grid = BeatGrid(beats, 4, 0, TimeSignature(4, 4), 8.5)
+        drums = SourceTrack("drums", "drums",
+                            drum_hits=[DrumHit(float(t), "kick", 100) for t in beats[2::4]])
+        bass = SourceTrack("bass", "bass",
+                           notes=[NoteEvent(float(t), float(t) + 1.5, 40) for t in beats[2::4]])
+        chords = [ChordSegment(0.0, float(beats[2]), None), *[ChordSegment(float(t), float(t) + 2.0, None)
+                                                                for t in beats[2::4]]]
+        moved = refine_bar_lines(feats, grid, [drums, bass], chords)
+        assert moved is not grid
+        assert moved.beat_in_bar(2) == 0 and moved.beat_in_bar(6) == 0
+        assert np.allclose(moved.beat_times, grid.beat_times)
+        assert refine_bar_lines(feats, moved, [drums, bass], chords) is moved
+
+    def test_refine_bpm_sharpens_a_coarse_tempo(self):
+        # the tempogram's nearest bin to 150 BPM is ~152; a stiff tracker needs the exact tempo
+        beats = 0.2 + 0.4 * np.arange(50)
+        feats = AudioFeatures(_clicks(beats, duration=20.5))
+        assert refine_bpm(feats.onset_env, SR, 152.4) == pytest.approx(150.0, abs=0.3)
+        assert refine_bpm(feats.onset_env[:40], SR, 152.4) == 152.4  # too short to refine
+        tracked = track_beats(feats.onset_env, SR, refine_bpm(feats.onset_env, SR, 152.4))
+        assert beat_f_measure(beats, tracked, t_max=20.0).f1 >= 0.95
+
+    def test_tempo_curve_only_for_a_gradual_change(self):
+        n = 60 * SR // HOP
+        steady = 0.5 * np.arange(100)
+        assert tempo_curve(steady, n, SR) is None
+        slipped = np.concatenate([steady[:50], steady[50:] + 0.25])  # one off-beat slip, same tempo
+        assert tempo_curve(slipped, n, SR) is None
+        assert tempo_curve(steady[:10], n, SR) is None
+        periods = np.linspace(0.6, 0.5, 100)  # 100 -> 120 BPM
+        curve = tempo_curve(np.concatenate([[0.0], np.cumsum(periods)]), n, SR)
+        assert curve is not None and curve.shape == (n,)
+        assert curve[0] == pytest.approx(100.0, rel=0.03) and curve[-1] == pytest.approx(120.0, rel=0.03)
 
     def test_silence_and_short_input(self):
         r = analyze_rhythm(AudioFeatures(np.zeros(SR * 3, dtype=np.float32)))

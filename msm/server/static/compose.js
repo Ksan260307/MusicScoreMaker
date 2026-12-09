@@ -304,8 +304,11 @@ function renderCompositionInfo(job) {
     onclick: () => { location.hash = `#/job/${job.parent}`; } }, comp.inspiration ? "参考にした曲を開く" : "前の案を開く") : null;
   const u = arr.usage || {};
   const usage = [];
-  if (u.input_tokens != null) usage.push(`入力 ${fmtInt(u.input_tokens)}`);
-  if (u.cache_read_input_tokens) usage.push(`キャッシュ読み込み ${fmtInt(u.cache_read_input_tokens)}`);
+  if (u.input_tokens != null) {  // all input, cached or not (with a login most of it is cache reads and writes)
+    const total = u.input_tokens + (u.cache_read_input_tokens || 0) + (u.cache_creation_input_tokens || 0);
+    usage.push(`入力 ${fmtInt(total)}` + (u.cache_read_input_tokens
+      ? `（うちキャッシュ読み込み ${fmtInt(u.cache_read_input_tokens)}）` : ""));
+  }
   if (u.output_tokens != null) usage.push(`出力 ${fmtInt(u.output_tokens)}`);
 
   fill(sec,
@@ -322,7 +325,7 @@ function renderCompositionInfo(job) {
     h("div", { class: "comp-grid" },
       h("div", {}, motifBox(plan), partsBox(plan)),
       crit ? scorecard(crit, comp) : null),
-    lyricsBox(plan),
+    lyricsBox(comp),
     arr.warnings && arr.warnings.length
       ? h("details", { class: "comp-warnings" }, h("summary", {}, `楽譜データの調整 ${arr.warnings.length} 件`),
         h("ul", { class: "warnings" }, arr.warnings.map((w) => h("li", {}, w)))) : null,
@@ -519,8 +522,10 @@ function partsBox(plan) {
     plan.style ? h("p", { class: "hint" }, plan.style) : null);
 }
 
-function lyricsBox(plan) {
-  const lyr = (plan.lyrics || []).filter((l) => l.text && l.text.trim());
+/** The lyrics as sung under the notes (Claude may have changed the plan's draft while setting them). */
+function lyricsBox(comp) {
+  const sung = (comp.sung_lyrics || []).filter((l) => l.text && l.text.trim());
+  const lyr = sung.length ? sung : ((comp.plan && comp.plan.lyrics) || []).filter((l) => l.text && l.text.trim());
   if (!lyr.length) return null;
   return h("details", { class: "comp-box lyrics-box", open: true }, h("summary", {}, "歌詞"),
     h("div", { class: "lyrics" }, lyr.map((l) => h("div", { class: "lyric-sec" },
@@ -537,7 +542,9 @@ function scorecard(crit, comp) {
     class: i === comp.chosen ? "chosen" : "", title: v.notes || "" },
   h("span", { class: "v-name" }, v.stage === "draft" ? "初稿" : `推敲 ${i}`),
   h("span", { class: "v-score" }, v.score != null ? `${v.score} 点` : "—"),
-  i === comp.chosen ? h("span", { class: "badge ok" }, "採用") : null))) : null;
+  i === comp.chosen ? h("span", { class: "badge ok" }, "採用") : null)))
+    : history.length === 1 && comp.revisions ? h("p", { class: "hint" }, "初稿に直すべき点がなかったため、推敲はしませんでした。")
+      : null;
   const checks = h("ul", { class: "checks" }, (crit.checks || []).map((c) => {
     const row = h("li", { class: `check-${c.status}` },
       h("span", { class: "mark", "aria-label": c.status }, CHECK_MARKS[c.status] || "○"),
@@ -553,7 +560,8 @@ function scorecard(crit, comp) {
   return h("div", { class: "comp-box scorecard" },
     h("h3", {}, "自己点検"),
     h("div", { class: "sc-top" }, ring, h("div", {},
-      h("p", { class: "hint" }, "ソフトウェアが楽譜を音楽理論の観点で点検した結果です。初稿の点検結果は Claude に返され、推敲に使われました。"),
+      h("p", { class: "hint" }, "ソフトウェアが楽譜を音楽理論の観点で点検した結果です。"
+        + (history.length > 1 ? "初稿の点検結果は Claude に返され、推敲に使われました。" : "")),
       versions)),
     checks,
     comp.notes || (chosen && chosen.notes) ? h("div", { class: "comp-notes" }, h("strong", {}, "作曲メモ"),

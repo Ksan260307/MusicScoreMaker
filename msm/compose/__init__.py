@@ -7,12 +7,13 @@
 """
 
 from .composer import (COMPOSITION_SCHEMA, ComposeOptions, CompositionOutcome, compose, composition_prompt,
-                       recheck)
+                       recheck, sung_lyrics)
 from .critique import Check, Critique, critique
 from .plan import PLAN_SCHEMA, CompositionPlan, PlanPart, PlanSection
 from .prompt import COMPOSE_SYSTEM, inspiration_of
 from .request import ENSEMBLES, GENRES, LYRICS_MODES, ComposeRequest
 
 __all__ = ["COMPOSITION_SCHEMA", "ComposeOptions", "CompositionOutcome", "compose", "composition_prompt", "recheck",
+           "sung_lyrics",
            "Check", "Critique", "critique", "PLAN_SCHEMA", "CompositionPlan", "PlanPart", "PlanSection",
            "COMPOSE_SYSTEM", "inspiration_of", "ENSEMBLES", "GENRES", "LYRICS_MODES", "ComposeRequest"]

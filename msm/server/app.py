@@ -335,13 +335,14 @@ def compose_info() -> dict:
 def composition_view(job: Job) -> dict | None:
     """The composer's notes for the UI: plan (song map), checks, versions. Types are normalised (the
     arrangement may come from a hand-edited file)."""
-    from ..compose import CompositionPlan, ComposeRequest, Critique
+    from ..compose import CompositionPlan, ComposeRequest, Critique, sung_lyrics
     from ..compose.request import ENSEMBLES, GENRES
 
     meta = job.arrangement.meta if isinstance(job.arrangement.meta, dict) else {}
     comp = meta.get("composition")
     if not isinstance(comp, dict):
         return None
+    res = job.result
     plan = CompositionPlan.from_dict(comp["plan"]).to_dict() if isinstance(comp.get("plan"), dict) else None
     crit = Critique.from_dict(comp["critique"]).to_dict() if isinstance(comp.get("critique"), dict) else None
     req = ComposeRequest.from_dict(comp.get("request") if isinstance(comp.get("request"), dict) else {})
@@ -359,10 +360,11 @@ def composition_view(job: Job) -> dict | None:
     request.update(genre_label=req.genre_label or "おまかせ", ensemble_label=req.ensemble_label,
                    instrument_ids=req.instrument_ids(), has_lyrics=bool(req.lyrics.strip()))
     insp = req.inspiration.get("title") if isinstance(req.inspiration.get("title"), str) else ""
-    res = job.result
     ts = res.grid.time_signature
-    return {"plan": plan, "critique": crit, "history": history, "chosen": chosen,
+    revisions = comp.get("revisions") if isinstance(comp.get("revisions"), int) else None
+    return {"plan": plan, "critique": crit, "history": history, "chosen": chosen, "revisions": revisions,
             "notes": str(comp.get("notes") or ""), "request": request, "inspiration": insp,
+            "sung_lyrics": [{"section": s, "text": t} for s, t in sung_lyrics(res)],
             "inspiration_facts": [str(f) for f in req.inspiration.get("facts") or [] if isinstance(f, str)],
             "sections": [dict(s) for s in res.sections],
             "seconds_per_bar": ts.quarters_per_bar * 60.0 / res.grid.quarter_tempo if res.grid.quarter_tempo else None,

@@ -93,7 +93,7 @@ def _build_parser() -> argparse.ArgumentParser:
     c.add_argument("--genre", default="", help="ジャンル（ID または自由入力。ID は --list で表示）")
     c.add_argument("--ensemble", default="", help="編成（ID。--list で表示）")
     c.add_argument("--instrument", action="append", default=[], metavar="ID",
-                   help="使う楽器（繰り返し指定可: --instrument piano --instrument flute。--ensemble の代わりに）")
+                   help="使う楽器（繰り返し指定可: --instrument piano --instrument flute。--ensemble と合わせると編成に加える）")
     c.add_argument("--measures", type=int, default=32, help="小節数（4〜96、既定 32）")
     c.add_argument("--key", default="", help="調（例: C, Am, F#m。省略時は Claude が選ぶ）")
     c.add_argument("--tempo", type=float, help="テンポ（BPM、40〜240。省略時は Claude が選ぶ）")
@@ -660,7 +660,7 @@ def _file_stem(title: str) -> str:
 def cmd_compose(args) -> int:
     from .arrange import DEFAULT_MODEL, ArrangeError, arrangement_result, compile_arrangement
     from .compose import (ENSEMBLES, GENRES, ComposeOptions, ComposeRequest, CompositionPlan, compose,
-                          composition_prompt, critique, inspiration_of, recheck)
+                          composition_prompt, critique, inspiration_of, recheck, sung_lyrics)
     from .compose.prompt import COMPOSE_SYSTEM, write_message
     from .score import ScoreError, ScoreOptions, build_score
 
@@ -690,6 +690,7 @@ def cmd_compose(args) -> int:
         plan = plan or CompositionPlan()
         history = comp.get("history") if isinstance(comp.get("history"), list) else []
         chosen = comp.get("chosen") if isinstance(comp.get("chosen"), int) else -1
+        revisions = comp.get("revisions") if isinstance(comp.get("revisions"), int) else None
         notes = str(comp.get("notes") or "")
         result, parts = arrangement_result(arr, compiled, {"type": "composition", "title": arr.title or plan.title})
         warnings, saved = compiled.problems, None
@@ -763,6 +764,7 @@ def cmd_compose(args) -> int:
         arr, compiled, crit, plan = out.arrangement, out.compiled, out.critique, out.plan
         result, parts, warnings, usage = out.result, out.parts, out.warnings, out.usage
         history, chosen, notes = out.history, out.chosen, out.arrangement.meta["composition"]["notes"]
+        revisions = options.revisions
         saved = True
 
     title = args.title or arr.title or plan.title or "オリジナル曲"
@@ -788,13 +790,15 @@ def cmd_compose(args) -> int:
     if plan.motif_bars:
         print("モチーフ: " + " | ".join(plan.motif_bars)
               + (f"  — {plan.motif_description}" if plan.motif_description else ""))
-    _print_critique(crit, history, chosen)
+    _print_critique(crit, history, chosen, revisions)
     if notes:
         print(f"作曲メモ: {notes}")
-    if plan.lyrics:
+    sung = sung_lyrics(result)  # as set to the melody (Claude may have changed the plan's lyrics)
+    if sung or plan.lyrics:
         print("歌詞:")
-        for name, text in plan.lyrics:
-            print(f"  [{name}] " + " / ".join(x.strip() for x in text.splitlines() if x.strip()))
+        for name, text in sung or [(n, " / ".join(x.strip() for x in t.splitlines() if x.strip()))
+                                   for n, t in plan.lyrics]:
+            print(f"  [{name}] {text}")
     for w in warnings:
         print(f"楽譜データの調整: {w}")
     line = _usage_line(usage)
@@ -808,8 +812,10 @@ def cmd_compose(args) -> int:
     return 0
 
 
-def _print_critique(crit, history: list, chosen: int) -> None:
+def _print_critique(crit, history: list, chosen: int, revisions: int | None = None) -> None:
     line = f"点検: {crit.score} 点（{crit.grade}）"
+    if len(history) == 1 and revisions:
+        line += "  直すべき点がなかったため、推敲はしませんでした"
     if len(history) > 1:
         steps = []
         for i, v in enumerate(history):

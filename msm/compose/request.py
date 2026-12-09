@@ -78,15 +78,21 @@ class ComposeRequest:
 
     @property
     def ensemble_label(self) -> str:
-        return ENSEMBLES[self.ensemble][0] if self.ensemble in ENSEMBLES else ""
+        """The ensemble's name, with any instruments added to it ("歌＋ピアノ ＋ ドラムセット")."""
+        if self.ensemble not in ENSEMBLES:
+            return ""
+        label, base = ENSEMBLES[self.ensemble]
+        extra = [i for i in dict.fromkeys(self.instruments) if i not in base]
+        return label + "".join(f" ＋ {get_instrument(i).name}" for i in extra)
 
     @property
     def sung(self) -> bool:
         return self.lyrics_mode in ("write", "given")
 
     def instrument_ids(self) -> list[str]:
-        """The instruments asked for (empty = Claude chooses). Lyrics need a singer: voice is added."""
-        ids = list(dict.fromkeys(self.instruments)) or list(ENSEMBLES.get(self.ensemble, ("", ()))[1])
+        """The instruments asked for: the ensemble's, then any added to it (empty = Claude chooses).
+        Lyrics need a singer: voice is added."""
+        ids = list(dict.fromkeys([*ENSEMBLES.get(self.ensemble, ("", ()))[1], *self.instruments]))
         if ids and self.sung and "voice" not in ids:
             ids.insert(0, "voice")
         return ids

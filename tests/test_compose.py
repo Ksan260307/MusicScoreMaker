@@ -72,6 +72,17 @@ def test_request_validation_and_defaults():
         ComposeRequest(lyrics_mode="given", lyrics="  ").validate()
 
 
+def test_added_instruments_join_the_ensemble():
+    req = song_request(ensemble="song_piano", instruments=["drums"])
+    assert req.instrument_ids() == ["voice", "piano", "drums"]
+    assert req.ensemble_label == "歌＋ピアノ ＋ ドラムセット"
+    assert "ピアノ（piano）" in composition_prompt(req)["user"]
+    no_piano = dict(PLAN, parts=[p for p in PLAN["parts"] if p["instrument"] != "piano"])
+    assert any("ピアノ" in p for p in CompositionPlan.from_dict(no_piano).problems(req))
+    assert ComposeRequest(instruments=["flute", "piano"]).instrument_ids() == ["flute", "piano"]
+    assert ComposeRequest(ensemble="band", instruments=["bass"]).instrument_ids() == ["voice", "guitar", "bass", "drums"]
+
+
 def test_request_instruments_and_round_trip():
     req = song_request(ensemble="piano_solo", instruments=[], lyrics_mode="write", motif="0:C4:1 | 0:D4:2")
     assert req.sung and req.instrument_ids()[0] in ("piano", "voice")
@@ -232,7 +243,7 @@ def test_prompt_preview_makes_no_call():
     p = composition_prompt(song_request(key="Am", tempo=90, motif="0:A4:2 2:C5:2"))
     assert p["system"] == COMPOSE_SYSTEM
     assert "雨上がりの朝の歌" in p["user"] and "Am" in p["user"] and "0:A4:2" in p["user"]
-    assert "作詞" in p["user"]
+    assert "作詞" in p["user"] and "1 小節に 3〜6 モーラ" in p["user"]
 
 
 def test_inspiration_has_no_notes_or_lyrics():
@@ -298,6 +309,21 @@ def test_a_lyric_moves_with_its_note(composed):
                                   "to_tick": tick + Q // 2}])
     moved = edited.part(voice.id)
     assert moved.lyrics.get(tick + Q // 2) == syl and tick not in moved.lyrics
+
+
+def test_sung_lyrics(composed):
+    from msm.compose import sung_lyrics
+
+    assert sung_lyrics(composed.result) == [("Aメロ", "あさのひかりがまどをてらす"), ("Bメロ", "きのうのあめはもうやんだ"),
+                                            ("サビ", "あるきだそうあたらしいみちを")]
+    reply = composition()
+    reply["parts"][0]["bars"] = [{"bars": "3", "notes": "0:E4:1:hel- 1:G4:1:lo 2:A4:1:my 3:G4:1:dear", "lower": ""},
+                                 {"bars": "4", "notes": "0:E4:1:a 1:G4:1:new 2.5:A4:1:day", "lower": ""}]
+    arr = Arrangement.from_dict(reply)
+    res, _ = arrangement_result(arr, compile_arrangement(arr), None)
+    assert sung_lyrics(res) == [("Aメロ", "hello my dear a new day")]  # a joined word, a phrase after the rest
+    res.tracks[0].lyrics.clear()
+    assert sung_lyrics(res) == []
 
 
 def test_saved_composition_round_trip(composed, tmp_path):
@@ -372,7 +398,9 @@ def test_compose_job(server):
     comp = job["composition"]
     assert comp["plan"]["title"] == "朝の光" and comp["critique"]["score"] >= 85
     assert [h["stage"] for h in comp["history"]] == ["draft", "revision"] and comp["chosen"] == 1
-    assert comp["request"]["ensemble_label"] == "歌＋ピアノ" and comp["request"]["instrument_ids"][0] == "voice"
+    assert comp["request"]["ensemble_label"] == "歌＋ピアノ ＋ ドラムセット"
+    assert comp["request"]["instrument_ids"] == ["voice", "piano", "drums"]
+    assert comp["revisions"] == 1 and comp["sung_lyrics"][0] == {"section": "Aメロ", "text": "あさのひかりがまどをてらす"}
     assert [s["name"] for s in comp["sections"]] == ["イントロ", "Aメロ", "Bメロ", "サビ", "アウトロ"]
     assert comp["seconds_per_bar"] == pytest.approx(2.5)
     r = server.post(f"/api/jobs/{job['id']}/scores", json={"parts": [p for p in job["parts"] if p["enabled"]]},
@@ -476,6 +504,16 @@ def test_cli_list_and_prompt(capsys):
     assert "===== system =====" in out and "夏の終わり" in out and "作詞" in out
 
 
+def test_cli_says_when_no_revision_was_needed(capsys):
+    from msm.cli import _print_critique
+
+    crit = critique(compiled_of(composition()), CompositionPlan.from_dict(PLAN), song_request())
+    _print_critique(crit, [{"stage": "draft", "score": crit.score}], 0, 1)
+    assert "推敲はしませんでした" in capsys.readouterr().out
+    _print_critique(crit, [{"stage": "draft", "score": crit.score}], 0, 0)  # none asked for
+    assert "推敲" not in capsys.readouterr().out
+
+
 def test_cli_errors(tmp_path, capsys):
     from msm.cli import main
 
@@ -501,6 +539,7 @@ def test_cli_compose_rerender_and_variation(monkeypatch, tmp_path, capsys):
     assert code == 0, capsys.readouterr().err
     printed = capsys.readouterr().out
     assert "点検: " in printed and "初稿" in printed and "（採用）" in printed and "構成: イントロ" in printed
+    assert "[Aメロ] あさのひかりがまどをてらす" in printed  # the lyrics as sung under the notes
     assert "あるきだそう" in json.dumps(gens[0].calls[0]["messages"], ensure_ascii=False)
     saved = tmp_path / "asa.arrangement.json"
     assert out.is_file() and (tmp_path / "asa.mid").is_file() and saved.is_file()

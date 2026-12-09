@@ -108,9 +108,12 @@ class CompositionOutcome:
 
 
 def composition_meta(plan: CompositionPlan, crit: Critique, history: list[dict], chosen: int, notes: str,
-                     request: ComposeRequest) -> dict:
-    return {"format": COMPOSITION_FORMAT, "plan": plan.to_dict(), "critique": crit.to_dict(), "history": history,
-            "chosen": chosen, "notes": notes, "request": request.to_dict()}
+                     request: ComposeRequest, revisions: int | None = None) -> dict:
+    d = {"format": COMPOSITION_FORMAT, "plan": plan.to_dict(), "critique": crit.to_dict(), "history": history,
+         "chosen": chosen, "notes": notes, "request": request.to_dict()}
+    if revisions is not None:
+        d["revisions"] = revisions  # revision rounds asked for (fewer ran when nothing was left to improve)
+    return d
 
 
 # ----------------------------------------------------------------------------- compose
@@ -234,7 +237,8 @@ def compose(request: ComposeRequest | None = None, options: ComposeOptions | Non
     if not arr.title.strip():
         arr.title = plan.title
     arr.meta.update({"model": gen.model, "usage": usage, "attempts": calls, "kind": "composition",
-                     "composition": composition_meta(plan, best.critique, history, chosen, best.notes, request)})
+                     "composition": composition_meta(plan, best.critique, history, chosen, best.notes, request,
+                                                     options.revisions)})
     source = {"type": "composition", "title": arr.title or plan.title or "オリジナル曲"}
     res, parts = arrangement_result(arr, best.compiled, source)
     at("done")
@@ -268,6 +272,45 @@ def _request_problems(compiled: CompiledArrangement, request: ComposeRequest) ->
     return [f"依頼された楽器のパートがありません: {', '.join(get_instrument(i).name + f'（{i}）' for i in missing)}"]
 
 
+def sung_lyrics(result) -> list[tuple[str, str]]:
+    """The lyrics as sung in the score, per section: [(section name, text)].
+
+    Claude may change the plan's lyrics while setting them to the melody, so this reads the syllables under
+    the notes. Phrases (a rest of half a beat or more) are separated by a space; English syllables ending in
+    "-" join the next one.
+    """
+    from ..score.notation import MeterContext
+
+    track = next((t for t in result.tracks if t.lyrics), None)
+    if track is None:
+        return []
+    beat = MeterContext.of(result.grid.time_signature).ticks_per_beat
+    ends = {}
+    prev_end = None
+    for n in sorted(track.q_notes, key=lambda n: n.tick):
+        ends[n.tick] = (prev_end, n.tick + n.dur)
+        prev_end = n.tick + n.dur if prev_end is None else max(prev_end, n.tick + n.dur)
+    marks = sorted((int(s["tick"]), str(s.get("name") or "")) for s in result.sections) or [(0, "")]
+    out: list[tuple[str, str]] = []
+    for i, (start, name) in enumerate(marks):
+        stop = marks[i + 1][0] if i + 1 < len(marks) else None
+        text, joined = "", True
+        for tick, syl in sorted(track.lyrics.items()):
+            if tick < start or (stop is not None and tick >= stop):
+                continue
+            before = ends.get(tick, (None, 0))[0]
+            gap = before is not None and tick - before >= max(1, beat // 2)
+            word = syl.rstrip("-")
+            latin = word[:1].isascii() and word[:1].isalpha()
+            if text and (gap or (latin and not joined)):
+                text += " "
+            text += word
+            joined = syl.endswith("-") or not latin
+        if text:
+            out.append((name, text))
+    return out
+
+
 def composition_prompt(request: ComposeRequest) -> dict:
     """What the first request sends (for "送信内容を確認"; no Claude call)."""
     return {"system": COMPOSE_SYSTEM, "user": plan_message(request)}
@@ -284,4 +327,4 @@ def recheck(arr: Arrangement) -> tuple[CompiledArrangement, Critique, Compositio
 
 
 __all__ = ["COMPOSITION_FORMAT", "COMPOSITION_SCHEMA", "ComposeOptions", "CompositionOutcome", "Version", "compose",
-           "composition_meta", "composition_prompt", "recheck"]
+           "composition_meta", "composition_prompt", "recheck", "sung_lyrics"]

@@ -89,7 +89,8 @@ def plan_message(request: ComposeRequest) -> str:
                  f"テンポ: {f'{r.tempo:g}' if r.tempo else 'おまかせ'}")
     lines.append(f"- 難易度: {r.difficulty}（{DIFFICULTY_GUIDE[int(r.difficulty)][0]}）")
     if r.lyrics_mode == "write":
-        lines.append("- 歌詞: 作詞もお願いします。曲のイメージに合うオリジナルの日本語の歌詞を、歌のセクションごとに書いてください")
+        lines.append("- 歌詞: 作詞もお願いします。曲のイメージに合うオリジナルの日本語の歌詞を、歌のセクションごとに書いてください。"
+                     "長さはセクションの小節数に収まるように（1 小節に 3〜6 モーラが目安。伸ばす音と息継ぎの休符の余裕を残す）")
     elif r.lyrics_mode == "given":
         lines.append("- 歌詞: 次の歌詞に曲を付けてください。歌詞は変えずにすべて使い、言葉の区切りに合わせてセクションに割り振ります")
         lines.append("```")

@@ -34,7 +34,7 @@ class JobCancelled(Exception):
 @dataclass
 class Job:
     id: str
-    kind: str  # analysis | arrangement
+    kind: str  # analysis | arrangement | composition
     title: str
     dir: Path
     status: str = "queued"
@@ -55,6 +55,7 @@ class Job:
     unrefined: Any = None  # the analysis before Claude's touch-up (result is the touched-up one while it is used)
     refine: dict = field(default_factory=dict)  # touch-up state: {"state": applied|original|failed|skipped, ...}
     assists: dict[str, "AssistTask"] = field(default_factory=dict)  # Claude's edit proposals (newest last)
+    stage: str = ""  # composition: plan | write | check | revise | done
 
     @property
     def active(self) -> bool:
@@ -63,7 +64,8 @@ class Job:
     def summary(self) -> dict:
         return {"id": self.id, "kind": self.kind, "title": self.title, "status": self.status,
                 "message": self.message, "progress": round(self.progress, 4), "created": self.created,
-                "finished": self.finished, "error": self.error, "parent": self.parent}
+                "finished": self.finished, "error": self.error, "parent": self.parent,
+                **({"stage": self.stage} if self.stage else {})}
 
 
 @dataclass

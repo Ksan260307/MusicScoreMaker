@@ -10,13 +10,15 @@
 <script src="/static/player.js" defer></script>
 <script src="/static/editor.js" defer></script>
 <script src="/static/app.js" defer></script>
+<script src="/static/compose.js" defer></script>
 </head>
 <body>
 <header class="topbar">
   <a class="brand" href="#" id="brand"><span class="logo" aria-hidden="true">𝄞</span>Music Score Maker
-    <span class="tagline">音源から楽譜をつくる</span></a>
+    <span class="tagline">音源から楽譜をつくる・AI と曲をつくる</span></a>
   <nav>
     <button type="button" class="ghost" id="btn-new">＋ 新しい解析</button>
+    <button type="button" class="ghost" id="btn-compose">✨ AI 作曲</button>
     <button type="button" class="ghost" id="btn-history">履歴</button>
   </nav>
 </header>
@@ -138,6 +140,78 @@
     <div id="recent" class="recent"></div>
   </section>
 
+  <!-- AI composition: the invitation on the home screen -->
+  <section class="card compose-cta" id="sec-compose-cta">
+    <div class="cta-text">
+      <div class="kicker">✨ AI 作曲</div>
+      <h2>音源がなくても、Claude とオリジナル曲をつくる</h2>
+      <p class="hint">イメージを伝えるだけで、Claude が作曲家のように<strong>構想 → 作曲 → 点検 → 推敲</strong>して、
+        歌詞つきの楽譜（五線譜・TAB 譜・ドラム譜）と MIDI に仕上げます。</p>
+      <div class="chips" id="cta-ideas"></div>
+    </div>
+    <button type="button" class="primary" id="btn-cta-compose">✨ 作曲をはじめる</button>
+  </section>
+
+  <!-- AI composition: the composer form -->
+  <section class="card hidden" id="sec-compose">
+    <div class="card-head">
+      <div><div class="kicker">✨ AI 作曲</div><h2>オリジナル曲をつくる</h2></div>
+      <span class="badge" id="cp-model"></span>
+    </div>
+    <ol class="steps static" aria-label="作曲の流れ">
+      <li><b>構想</b><span>イメージ・構成・モチーフ</span></li>
+      <li><b>作曲</b><span>全パートの全小節</span></li>
+      <li><b>点検</b><span>和声・終止・音域・モチーフ…</span></li>
+      <li><b>推敲</b><span>点検結果をもとに磨く</span></li>
+    </ol>
+    <div class="notice hidden" id="cp-status"></div>
+    <div class="inspire hidden" id="cp-inspire"></div>
+    <label class="field"><span>どんな曲？ <small id="cp-theme-count">0 / 2000</small></span>
+      <textarea id="cp-theme" rows="3" maxlength="2000"
+        placeholder="例: 雨上がりの朝、窓から差しこむ光。少し切ないけれど前向きになれる曲"></textarea></label>
+    <div class="idea-row"><button type="button" class="ghost" id="btn-dice">🎲 アイデアをもらう</button></div>
+    <div class="field"><span>ジャンル</span>
+      <div class="chips selectable" id="cp-genres" role="radiogroup" aria-label="ジャンル"></div>
+      <input id="cp-genre-free" maxlength="100" placeholder="ほかのジャンル（自由入力。例: シティポップ、和風、タンゴ）"></div>
+    <div class="field"><span>編成</span>
+      <div class="chips selectable" id="cp-ensembles" role="radiogroup" aria-label="編成"></div>
+      <div class="chips selectable hidden" id="cp-instruments" aria-label="楽器"></div></div>
+    <div class="field"><span>歌詞</span>
+      <div class="chips selectable" id="cp-lyrics-mode" role="radiogroup" aria-label="歌詞"></div>
+      <textarea id="cp-lyrics" class="hidden" rows="5" maxlength="4000"
+        placeholder="曲を付けたい歌詞（セクションの区切りは空行で）"></textarea></div>
+    <div class="grid">
+      <label class="field"><span>長さ</span><select id="cp-measures"></select></label>
+      <label class="field"><span>調</span><select id="cp-key"></select></label>
+      <label class="field"><span>拍子</span><select id="cp-ts"></select></label>
+      <label class="field"><span>テンポ（BPM）</span>
+        <input id="cp-tempo" type="number" min="40" max="240" step="1" placeholder="おまかせ"></label>
+      <label class="field"><span>難易度</span><select id="cp-difficulty"></select></label>
+      <label class="field"><span>考える深さ</span>
+        <select id="cp-effort">
+          <option value="medium">medium（速い）</option>
+          <option value="high" selected>high（標準）</option>
+          <option value="xhigh">xhigh</option>
+          <option value="max">max（じっくり）</option>
+        </select></label>
+      <label class="field"><span>推敲の回数</span><select id="cp-revisions"></select></label>
+    </div>
+    <details class="advanced">
+      <summary>モチーフを指定する（上級）</summary>
+      <label class="field"><span>モチーフ（小節テキスト。| で小節を区切る）</span>
+        <input id="cp-motif" maxlength="600" spellcheck="false" autocomplete="off"
+          placeholder="例: 0:E4:1 1:G4:1 2:A4:1 3:G4:1 | 0:E4:2 2:D4:2"></label>
+      <p class="hint">「開始:音高:長さ」をスペース区切りで（位置と長さは四分音符いくつ分か。C4 = 中央のド）。この動機から曲を展開します。</p>
+    </details>
+    <p class="note cost"><span id="cp-cost">Claude を呼び出すと利用分が発生します</span>。
+      構想・作曲・推敲で Claude を数回呼び出します（推敲 1 回なら通常 3 回）。送信するのはこの画面の内容だけです。</p>
+    <div class="actions">
+      <span class="error" id="compose-error" role="alert"></span>
+      <button type="button" class="ghost" id="btn-cp-prompt">送信内容を確認</button>
+      <button type="button" class="primary" id="btn-compose-go">✨ 作曲する</button>
+    </div>
+  </section>
+
   <!-- 2. progress -->
   <section class="card hidden" id="sec-progress">
     <div class="progress-head">
@@ -148,6 +222,7 @@
       <button type="button" class="ghost danger" id="btn-cancel">中止</button>
     </div>
     <div class="bar"><div class="bar-fill" id="prog-fill"></div></div>
+    <ol class="steps hidden" id="prog-steps" aria-label="作曲の進み具合"></ol>
     <p class="prog-msg" id="prog-msg"></p>
     <div class="error-box hidden" id="prog-error"></div>
     <div class="actions hidden" id="prog-actions">
@@ -236,6 +311,10 @@
       <span class="badge" id="claude-model"></span>
     </div>
     <p class="hint">指示と楽器・難易度を選ぶと、Claude（Anthropic の AI）が解析結果をもとに編曲し、そのまま楽譜にします。</p>
+    <div class="inspire-row hidden" id="ar-inspire">
+      <span>🎧 この曲の雰囲気（テンポ感・リズム・響き・編成）を参考に、まったく新しいオリジナル曲をつくることもできます。</span>
+      <button type="button" class="ghost" id="btn-inspire">✨ この雰囲気で作曲する</button>
+    </div>
     <div class="notice hidden" id="claude-status"></div>
     <label class="field"><span>指示 <small id="instr-count">0 / 2000</small></span>
       <textarea id="ar-instruction" rows="3" maxlength="2000"

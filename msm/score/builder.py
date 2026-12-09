@@ -20,7 +20,7 @@ from ..theory import Chord, Key
 from .difficulty import (chord_root_line, harmony_rhythm, simplify_chart, simplify_drums, simplify_harmony,
                          simplify_line)
 from .fretboard import Fretboard, FingeringParams, assign_frets, best_shape, shape_fingering, suggest_capo
-from .model import ChordShape, Event, Score, ScorePart, Staff, Voice
+from .model import ChordShape, Event, Score, ScorePart, ScoreSection, Staff, Voice
 from .notation import MeterContext
 from .solo import arrange_solo
 
@@ -106,11 +106,24 @@ def build_score(result, parts: list[PartConfig] | None = None, options: ScoreOpt
     score = Score(title=opts.title or _default_title(result), composer=opts.composer, key=ctx.key,
                   time_signature=grid.time_signature, tempo=grid.quarter_tempo, ticks_per_bar=bar,
                   measure_count=measures, parts=score_parts, swing=swing, chords=chart,
-                  source=dict(result.source), arranger=opts.arranger)
+                  source=dict(result.source), arranger=opts.arranger,
+                  sections=_sections(getattr(result, "sections", None) or [], total))
     for p in score_parts:
         score.warnings.extend(f"{p.name}: {w}" for w in p.warnings)
     score.validate()
     return score
+
+
+def _sections(raw: list[dict], total: int) -> list[ScoreSection]:
+    out: dict[int, ScoreSection] = {}
+    for s in raw:
+        try:
+            tick = int(s.get("tick", 0))
+        except (TypeError, ValueError):
+            continue
+        if 0 <= tick < total:
+            out[tick] = ScoreSection(tick, str(s.get("name") or "")[:40], str(s.get("dynamic") or ""))
+    return [out[t] for t in sorted(out)]
 
 
 def _default_title(result) -> str:
@@ -151,6 +164,8 @@ def _build_part(cfg: PartConfig, result, ctx: _Ctx, index: int) -> ScorePart:
         _pitched_part(sp, track, ctx, level, note_level, lower)
         if track.kind == "melody":
             ctx.melody_ids.add(sp.id)
+        if track.lyrics and cfg.notation != "tab":
+            sp.lyrics = {t: s for t, s in track.lyrics.items() if 0 <= t < ctx.total_ticks}
     if sp.capo:
         sp.directions.append((0, f"Capo {sp.capo}"))
     sp.stats["difficulty"] = level

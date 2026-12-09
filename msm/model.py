@@ -127,6 +127,7 @@ class SourceTrack:
     q_notes: list["QNote"] = field(default_factory=list)  # quantized notes (ticks)
     q_drum_hits: list["QDrumHit"] = field(default_factory=list)
     quantize_report: dict = field(default_factory=dict)
+    lyrics: dict[int, str] = field(default_factory=dict)  # tick of a q_note onset -> sung syllable
 
     def to_dict(self) -> dict:
         return {"name": self.name, "kind": self.kind, "label": self.label, "stem": self.stem,
@@ -136,7 +137,8 @@ class SourceTrack:
                 "drum_hits": [h.to_list() for h in self.drum_hits],
                 "q_notes": [n.to_list() for n in self.q_notes],
                 "q_drum_hits": [h.to_list() for h in self.q_drum_hits],
-                "quantize_report": self.quantize_report}
+                "quantize_report": self.quantize_report,
+                **({"lyrics": [[t, s] for t, s in sorted(self.lyrics.items())]} if self.lyrics else {})}
 
     @classmethod
     def from_dict(cls, d: dict) -> "SourceTrack":
@@ -148,7 +150,8 @@ class SourceTrack:
                    drum_hits=[DrumHit.from_list(v) for v in d.get("drum_hits", [])],
                    q_notes=[QNote.from_list(v) for v in d.get("q_notes", [])],
                    q_drum_hits=[QDrumHit.from_list(v) for v in d.get("q_drum_hits", [])],
-                   quantize_report=dict(d.get("quantize_report", {})))
+                   quantize_report=dict(d.get("quantize_report", {})),
+                   lyrics={int(t): str(s) for t, s in (d.get("lyrics") or [])})
 
 
 def notes_to_array(notes: list[NoteEvent]) -> np.ndarray:

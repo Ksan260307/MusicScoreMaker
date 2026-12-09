@@ -118,6 +118,7 @@ class ScorePart:
     directions: list[tuple[int, str]] = field(default_factory=list)  # (tick, text) shown above the staff
     warnings: list[str] = field(default_factory=list)
     stats: dict = field(default_factory=dict)
+    lyrics: dict[int, str] = field(default_factory=dict)  # tick -> syllable under the note starting there
 
     @property
     def is_percussion(self) -> bool:
@@ -136,7 +137,20 @@ class ScorePart:
                 "chords": [c.to_dict(self.key) for c in self.chords],
                 "shapes": {k: s.to_dict() for k, s in self.shapes.items()},
                 "directions": [list(d) for d in self.directions],
-                "warnings": self.warnings, "stats": self.stats}
+                "warnings": self.warnings, "stats": self.stats,
+                **({"lyrics": [[t, s] for t, s in sorted(self.lyrics.items())]} if self.lyrics else {})}
+
+
+@dataclass
+class ScoreSection:
+    """A section of the piece: a rehearsal mark (its name) and the dynamic from there on."""
+
+    tick: int
+    name: str = ""
+    dynamic: str = ""  # pp | p | mp | mf | f | ff | "" (unchanged)
+
+    def to_dict(self) -> dict:
+        return {"tick": self.tick, "name": self.name, "dynamic": self.dynamic}
 
 
 @dataclass
@@ -155,6 +169,7 @@ class Score:
     source: dict = field(default_factory=dict)
     arranger: str = ""
     edits: list[dict] = field(default_factory=list)  # manual edits applied after building (msm.score.edit)
+    sections: list[ScoreSection] = field(default_factory=list)  # rehearsal marks and dynamics
 
     @property
     def ticks_per_beat(self) -> int:
@@ -181,4 +196,5 @@ class Score:
                 "ticks_per_bar": self.ticks_per_bar, "measure_count": self.measure_count,
                 "swing": self.swing, "chords": [c.to_dict(self.key) for c in self.chords],
                 "parts": [p.to_dict() for p in self.parts], "warnings": self.warnings, "source": self.source,
+                **({"sections": [s.to_dict() for s in self.sections]} if self.sections else {}),
                 **({"edits": self.edits} if self.edits else {})}

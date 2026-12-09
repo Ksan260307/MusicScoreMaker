@@ -161,6 +161,7 @@ class AnalysisResult:
     stems: dict = field(default_factory=dict, repr=False)  # name -> mono audio at SR (not serialised)
     refinement: dict = field(default_factory=dict)  # Claude's touch-up (msm.arrange.refine): summary, changes
     review: dict = field(default_factory=dict)  # Claude's checks during the analysis (msm.arrange.review)
+    sections: list[dict] = field(default_factory=list)  # {"bar", "tick", "name", "dynamic"}: rehearsal marks
 
     # ----------------------------------------------------------- accessors
     @property
@@ -197,6 +198,7 @@ class AnalysisResult:
             "timings": {k: round(v, 3) for k, v in self.timings.items()},
             **({"refinement": self.refinement} if self.refinement else {}),
             **({"review": self.review} if self.review else {}),
+            **({"sections": self.sections} if self.sections else {}),
         }
 
     @classmethod
@@ -212,7 +214,8 @@ class AnalysisResult:
             tracks=[SourceTrack.from_dict(t) for t in d["tracks"]], separation=d.get("separation", {}),
             engines=d.get("engines", {}), options=d.get("options", {}), warnings=list(d.get("warnings", [])),
             timings=dict(d.get("timings", {})), refinement=dict(d.get("refinement") or {}),
-            review=dict(d.get("review") or {}))
+            review=dict(d.get("review") or {}),
+            sections=[dict(s) for s in d.get("sections") or [] if isinstance(s, dict)])
 
     def save(self, path: str | Path) -> Path:
         p = Path(path)

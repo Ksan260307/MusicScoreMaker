@@ -3,6 +3,7 @@
   python -m msm analyze <file|URL> [-o result.json]
   python -m msm score <file|URL|result.json> [-o score.musicxml] [--difficulty 2] [--part ...]
   python -m msm arrange <file|URL|result.json|x.arrangement.json> [-i "ピアノソロに"] [--instrument piano]
+  python -m msm compose ["曲のイメージ"] [--genre jpop] [--ensemble song_piano] [--write-lyrics]   AI 作曲
   python -m msm serve [--port 8000] [--open]          Web UI（ブラウザで http://127.0.0.1:8000 を開く）
 """
 
@@ -79,6 +80,54 @@ def _build_parser() -> argparse.ArgumentParser:
     r.add_argument("--max-repairs", type=int, default=1, help="問題があったときに Claude に直してもらう回数（既定 1）")
     r.add_argument("--max-tokens", type=int, default=64000, help="Claude の出力トークン上限（既定 64000、API のみ）")
     _add_analysis_args(r)
+
+    c = sub.add_parser("compose", help="Claude にオリジナル曲を作曲してもらい楽譜を作成（AI 作曲）",
+                       description="Claude（Anthropic の LLM）が作曲家のように 構想 → 作曲 → 点検 → 推敲 して、"
+                                   "オリジナル曲の楽譜（歌詞・リハーサルマーク・強弱つき）を作ります。点検はこのソフトが"
+                                   "音楽理論の観点で行い、その結果をもとに Claude が推敲します。"
+                                   "保存した作曲 JSON（*.arrangement.json）を指定すると、Claude を呼ばずに楽譜を作り直して点検します。")
+    c.add_argument("theme", nargs="?", default="",
+                   help="どんな曲か（例: \"雨上がりの朝の、少し切ないけれど前向きな曲\"。省略時は Claude におまかせ）。"
+                        "作曲 JSON（*.arrangement.json）を指定すると楽譜の作り直し")
+    c.add_argument("-o", "--output", help="保存先（.musicxml / .mxl / .mid / .json。省略時は <曲名>.musicxml）")
+    c.add_argument("--genre", default="", help="ジャンル（ID または自由入力。ID は --list で表示）")
+    c.add_argument("--ensemble", default="", help="編成（ID。--list で表示）")
+    c.add_argument("--instrument", action="append", default=[], metavar="ID",
+                   help="使う楽器（繰り返し指定可: --instrument piano --instrument flute。--ensemble の代わりに）")
+    c.add_argument("--measures", type=int, default=32, help="小節数（4〜96、既定 32）")
+    c.add_argument("--key", default="", help="調（例: C, Am, F#m。省略時は Claude が選ぶ）")
+    c.add_argument("--tempo", type=float, help="テンポ（BPM、40〜240。省略時は Claude が選ぶ）")
+    c.add_argument("--time-signature", default="", help="拍子（例: 4/4, 3/4, 6/8。省略時は Claude が選ぶ）")
+    c.add_argument("--difficulty", type=int, choices=[1, 2, 3, 4, 5],
+                   help="難易度（1=入門〜5=上級、既定 3。作曲 JSON から作り直すときは保存時の難易度）")
+    lyr = c.add_mutually_exclusive_group()
+    lyr.add_argument("--write-lyrics", action="store_true", help="作詞も Claude に任せる（歌のパートが付きます）")
+    lyr.add_argument("--lyrics", metavar="FILE", help="このテキストファイルの歌詞に曲を付ける（セクションの区切りは空行）")
+    c.add_argument("--motif", default="",
+                   help="モチーフ（小節テキスト。| で小節を区切る。例: \"0:E4:1 1:G4:1 2:A4:2 | 0:G4:4\"）")
+    c.add_argument("--inspired-by", metavar="ANALYSIS_JSON",
+                   help="この解析結果の雰囲気（テンポ感・リズム・響き・編成）を参考にする。"
+                        "Claude には特徴の要約だけを送り、音符や歌詞は送りません")
+    c.add_argument("--variation", metavar="ARRANGEMENT_JSON",
+                   help="保存した作曲 JSON と同じ構想（構成・コード・モチーフ）で、別案を作る")
+    c.add_argument("--revisions", type=int, default=1, help="推敲の回数（0〜3、既定 1）")
+    c.add_argument("--title", help="楽譜の曲名（省略時は Claude が付けた曲名）")
+    c.add_argument("--composer", default="Claude（AI 作曲）", help="作曲者の表記（既定: Claude（AI 作曲））")
+    c.add_argument("--transpose", type=int, default=0, help="楽譜全体の移調（半音）")
+    c.add_argument("--chord-symbols", default="auto", choices=["auto", "all", "none"], help="コードネームの表示")
+    c.add_argument("--no-diagrams", action="store_true", help="コードダイアグラムを付けない")
+    c.add_argument("--midi", help="MIDI ファイルも保存する")
+    c.add_argument("--save-arrangement", help="作曲 JSON の保存先（省略時は <出力名>.arrangement.json）")
+    c.add_argument("--show-prompt", action="store_true", help="Claude に送る最初の依頼を表示して終了（Claude は呼びません）")
+    c.add_argument("--list", action="store_true", help="ジャンルと編成の ID を表示して終了")
+    c.add_argument("--model", default=None, help="Claude のモデル（既定: claude-opus-5-5）")
+    c.add_argument("--effort", default="high", choices=["low", "medium", "high", "xhigh", "max"],
+                   help="Claude の思考の深さ（既定: high）")
+    c.add_argument("--max-repairs", type=int, default=1, help="楽譜データに誤りがあったときに直してもらう回数（既定 1）")
+    c.add_argument("--max-tokens", type=int, default=64000, help="Claude の出力トークン上限（既定 64000、API のみ）")
+    c.add_argument("--claude-backend", choices=["login", "api"], default=None,
+                   help="Claude の使い方: login = Claude にログイン（Claude Code、既定）/ api = API キー")
+    c.add_argument("-q", "--quiet", action="store_true", help="進捗を表示しない")
 
     w = sub.add_parser("serve", help="Web UI を起動（ブラウザで操作）",
                        description="ローカルで Web UI を起動します。既定では自分の PC（127.0.0.1）からだけ使えます。")
@@ -578,6 +627,202 @@ def _with_name_suffix(path: Path, suffix: str) -> Path:
     return path.with_name(name + suffix)
 
 
+COMPOSE_STAGES = {"plan": "構想", "write": "作曲", "check": "点検", "revise": "推敲", "done": "仕上げ"}
+CHECK_MARKS = {"good": "◎", "ok": "○", "warn": "△"}
+
+
+def _fail(message: str) -> int:
+    print(f"エラー: {message}", file=sys.stderr)
+    return 2
+
+
+def _load_composition(path: str):
+    """(Arrangement, its meta["composition"]) of a saved composition JSON, or an exit code."""
+    from .arrange import Arrangement
+
+    try:
+        arr = Arrangement.load(path)
+    except (OSError, ValueError, KeyError, TypeError) as e:
+        return _fail(f"作曲 JSON を読み込めませんでした: {e}")
+    comp = arr.meta.get("composition")
+    if not isinstance(comp, dict) or not isinstance(comp.get("plan"), dict):
+        return _fail(f"{path} は作曲 JSON ではありません（編曲 JSON は msm arrange で楽譜を作り直せます）")
+    return arr, comp
+
+
+def _file_stem(title: str) -> str:
+    import re
+
+    stem = re.sub(r'[\\/:*?"<>|\x00-\x1f]', "_", title).strip(" .")[:80]
+    return stem or "composition"
+
+
+def cmd_compose(args) -> int:
+    from .arrange import DEFAULT_MODEL, ArrangeError, arrangement_result, compile_arrangement
+    from .compose import (ENSEMBLES, GENRES, ComposeOptions, ComposeRequest, CompositionPlan, compose,
+                          composition_prompt, critique, inspiration_of, recheck)
+    from .compose.prompt import COMPOSE_SYSTEM, write_message
+    from .score import ScoreError, ScoreOptions, build_score
+
+    t0 = time.perf_counter()
+    if args.list:
+        print("ジャンル（--genre。自由入力もできます）:")
+        for gid, (label, guide) in GENRES.items():
+            print(f"  {gid:<10} {label} — {guide}")
+        print("編成（--ensemble）:")
+        for eid, (label, insts) in ENSEMBLES.items():
+            print(f"  {eid:<13} {label}（{', '.join(insts)}）")
+        return 0
+
+    usage: dict = {}
+    if args.theme.lower().endswith(ARRANGEMENT_SUFFIX) and Path(args.theme).is_file():
+        # a saved composition: render and check it again, no Claude call
+        loaded = _load_composition(args.theme)
+        if isinstance(loaded, int):
+            return loaded
+        arr, comp = loaded
+        compiled, crit, plan, req = recheck(arr)
+        if args.difficulty and args.difficulty != req.difficulty:
+            compiled = compile_arrangement(arr, difficulty=args.difficulty)
+            crit = critique(compiled, plan, req)
+        if not compiled.usable:
+            return _fail("作曲 JSON に楽譜にできるパートがありません: " + " / ".join(compiled.errors[:3]))
+        plan = plan or CompositionPlan()
+        history = comp.get("history") if isinstance(comp.get("history"), list) else []
+        chosen = comp.get("chosen") if isinstance(comp.get("chosen"), int) else -1
+        notes = str(comp.get("notes") or "")
+        result, parts = arrangement_result(arr, compiled, {"type": "composition", "title": arr.title or plan.title})
+        warnings, saved = compiled.problems, None
+    else:
+        lyrics_mode, lyrics = "none", ""
+        if args.lyrics:
+            try:
+                lyrics = Path(args.lyrics).read_text(encoding="utf-8-sig")
+            except (OSError, UnicodeDecodeError) as e:
+                return _fail(f"歌詞ファイルを読み込めませんでした: {e}")
+            lyrics_mode = "given"
+        elif args.write_lyrics:
+            lyrics_mode = "write"
+        req = ComposeRequest(theme=args.theme.strip(), genre=args.genre.strip(), ensemble=args.ensemble.strip(),
+                             instruments=list(args.instrument), measures=args.measures, key=args.key.strip(),
+                             tempo=args.tempo, time_signature=args.time_signature.strip(),
+                             difficulty=args.difficulty or 3, lyrics_mode=lyrics_mode, lyrics=lyrics,
+                             motif=args.motif.strip())
+        plan = None
+        if args.variation:
+            loaded = _load_composition(args.variation)
+            if isinstance(loaded, int):
+                return loaded
+            _, comp = loaded
+            plan = CompositionPlan.from_dict(comp["plan"])
+            if plan.problems():
+                return _fail("保存されている構想が読めません: " + " / ".join(plan.problems()[:2]))
+            req = ComposeRequest.from_dict(comp.get("request") if isinstance(comp.get("request"), dict) else {})
+        elif args.inspired_by:
+            from .analysis.pipeline import AnalysisError, AnalysisResult
+
+            try:
+                ref = AnalysisResult.load(args.inspired_by)
+            except (AnalysisError, OSError, ValueError, KeyError, TypeError) as e:
+                return _fail(f"解析結果 JSON を読み込めませんでした: {e}")
+            req.inspiration = inspiration_of(ref, title=_stem(args.inspired_by))
+        try:
+            req.validate()
+        except (ValueError, KeyError) as e:
+            return _fail(str(e).strip(chr(34) + chr(39)))
+        if args.show_prompt:
+            print("===== system =====")
+            print(COMPOSE_SYSTEM)
+            print("===== user =====")
+            print(write_message(plan, req, variation=True) if plan is not None else composition_prompt(req)["user"])
+            return 0
+        options = ComposeOptions(model=args.model or DEFAULT_MODEL, effort=args.effort, max_tokens=args.max_tokens,
+                                 revisions=args.revisions, max_repairs=args.max_repairs)
+        if args.claude_backend:
+            options.backend = args.claude_backend
+        try:
+            options.validate()
+        except ValueError as e:
+            return _fail(str(e))
+        say = None if args.quiet else (lambda m: print(f"\r  {m}\033[K", end="", file=sys.stderr, flush=True))
+
+        def stage(name: str) -> None:  # one line per stage; the progress of a stage overwrites itself below it
+            if not args.quiet:
+                print(f"\r\033[K[{COMPOSE_STAGES.get(name, name)}]", file=sys.stderr, flush=True)
+
+        if not args.quiet:
+            what = "同じ構想で別案を" if plan is not None else "構想 → 作曲 → 点検 → 推敲 の順に"
+            print(f"Claude（{options.model}）が{what}作曲します（推敲 {options.revisions} 回）。"
+                  "送るのは依頼内容だけです。", file=sys.stderr)
+        try:
+            out = compose(req, options, progress=say, stage=stage, plan=plan)
+        except ArrangeError as e:
+            if not args.quiet:
+                print(file=sys.stderr)
+            return _fail(str(e))
+        arr, compiled, crit, plan = out.arrangement, out.compiled, out.critique, out.plan
+        result, parts, warnings, usage = out.result, out.parts, out.warnings, out.usage
+        history, chosen, notes = out.history, out.chosen, out.arrangement.meta["composition"]["notes"]
+        saved = True
+
+    title = args.title or arr.title or plan.title or "オリジナル曲"
+    dest = Path(args.output) if args.output else Path(f"{_file_stem(title)}.musicxml")
+    if saved:
+        saved = Path(args.save_arrangement) if args.save_arrangement else _with_name_suffix(dest, ARRANGEMENT_SUFFIX)
+        arr.save(saved)
+    try:
+        opts = ScoreOptions(title=title, composer=args.composer or "", transpose=args.transpose,
+                            chord_symbols=args.chord_symbols, chord_diagrams=not args.no_diagrams)
+        score = build_score(result, parts, opts)
+    except (ScoreError, ValueError) as e:
+        return _fail(str(e))
+    dest = _write_score(score, dest, args.midi)
+
+    _print_score(score)
+    if arr.summary:
+        print(f"紹介: {arr.summary}")
+    if plan.concept:
+        print(f"構想: {plan.concept}")
+    if plan.sections:
+        print("構成: " + " → ".join(f"{s.name}（{s.bars} 小節・{s.dynamic}）" for s in plan.sections))
+    if plan.motif_bars:
+        print("モチーフ: " + " | ".join(plan.motif_bars)
+              + (f"  — {plan.motif_description}" if plan.motif_description else ""))
+    _print_critique(crit, history, chosen)
+    if notes:
+        print(f"作曲メモ: {notes}")
+    if plan.lyrics:
+        print("歌詞:")
+        for name, text in plan.lyrics:
+            print(f"  [{name}] " + " / ".join(x.strip() for x in text.splitlines() if x.strip()))
+    for w in warnings:
+        print(f"楽譜データの調整: {w}")
+    line = _usage_line(usage)
+    if line:
+        print(line)
+    if saved:
+        print(f"作曲 JSON: {saved}（msm compose {saved} で Claude を使わずに楽譜を作り直せます。"
+              f"--variation {saved} で同じ構想の別案）")
+    print(f"保存しました: {dest}" + (f" , {args.midi}" if args.midi else "")
+          + f"  ({time.perf_counter() - t0:.1f} 秒)")
+    return 0
+
+
+def _print_critique(crit, history: list, chosen: int) -> None:
+    line = f"点検: {crit.score} 点（{crit.grade}）"
+    if len(history) > 1:
+        steps = []
+        for i, v in enumerate(history):
+            name = "初稿" if v.get("stage") == "draft" else f"推敲 {i}"
+            steps.append(f"{name} {v.get('score')} 点" + ("（採用）" if i == chosen else ""))
+        line += "  " + " → ".join(steps)
+    print(line)
+    for c in crit.checks:
+        print(f"  {CHECK_MARKS.get(c.status, '○')} {c.label}: {c.detail}")
+        for f in c.findings[:5]:
+            print(f"      - {f}")
+
+
 LOOPBACK = {"127.0.0.1", "localhost", "::1"}
 
 
@@ -641,6 +886,8 @@ def main(argv: list[str] | None = None) -> int:
         return cmd_score(args)
     if args.command == "arrange":
         return cmd_arrange(args)
+    if args.command == "compose":
+        return cmd_compose(args)
     if args.command == "serve":
         return cmd_serve(args)
     return cmd_analyze(args)

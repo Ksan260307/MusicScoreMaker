@@ -19,6 +19,10 @@
   POST   /api/jobs/{id}/refinement           use the analysis with / without Claude's touch-up
   POST   /api/jobs/{id}/arrange              new Claude arrangement job (the user's Claude sign-in or API account)
   POST   /api/jobs/{id}/arrange/prompt       what would be sent to Claude (no API call)
+  POST   /api/compose                        new Claude composition job: an original piece (plan → write → check
+                                             → revise); ``plan_from`` = a new take on a composition's plan,
+                                             ``inspired_by`` = in the mood of an analysed song
+  POST   /api/compose/prompt                 what the composition's first request would send (no API call)
 
 The server is meant for the local machine: it binds to 127.0.0.1, rejects foreign Host headers
 (DNS rebinding) and requires the ``X-MSM-Client`` header on every state-changing request, so other
@@ -128,6 +132,27 @@ class AssistBody(BaseModel):
     from_bar: int | None = Field(None, ge=1)
     to_bar: int | None = Field(None, ge=1)
     effort: Literal["low", "medium", "high"] = "medium"
+
+
+class ComposeBody(BaseModel):
+    theme: str = Field("", max_length=2000)
+    genre: str = Field("", max_length=100)
+    ensemble: str = Field("", max_length=50)
+    instruments: list[str] = Field(default_factory=list, max_length=12)
+    measures: int = 32
+    key: str = Field("", max_length=10)
+    tempo: float | None = None
+    time_signature: str = Field("", max_length=10)
+    difficulty: int = 3
+    lyrics_mode: str = Field("none", max_length=10)
+    lyrics: str = Field("", max_length=4000)
+    motif: str = Field("", max_length=600)
+    effort: str = "high"
+    model: str | None = Field(None, max_length=100)
+    revisions: int = 1
+    max_repairs: int = 1
+    plan_from: str | None = Field(None, max_length=20)  # a composition job: write its plan anew
+    inspired_by: str | None = Field(None, max_length=20)  # an analysis job: compose in its mood
 
 
 class ArrangeBody(BaseModel):
@@ -293,6 +318,57 @@ def claude_info(settings: "ServerSettings") -> dict:
             "assist_max_bars": MAX_BARS}
 
 
+def compose_info() -> dict:
+    """Choices of the composer form."""
+    from ..arrange.arrangement import TIME_SIGNATURES
+    from ..compose.composer import MAX_REVISIONS
+    from ..compose.request import (DEFAULT_MEASURES, ENSEMBLES, GENRES, LYRICS_MODES, MAX_MEASURES, MAX_TEMPO,
+                                   MIN_MEASURES, MIN_TEMPO)
+
+    return {"genres": [{"id": k, "label": v[0], "text": v[1]} for k, v in GENRES.items()],
+            "ensembles": [{"id": k, "label": v[0], "instruments": list(v[1])} for k, v in ENSEMBLES.items()],
+            "lyrics_modes": LYRICS_MODES, "time_signatures": list(TIME_SIGNATURES),
+            "measures": {"min": MIN_MEASURES, "max": MAX_MEASURES, "default": DEFAULT_MEASURES},
+            "tempo": {"min": MIN_TEMPO, "max": MAX_TEMPO}, "max_revisions": MAX_REVISIONS}
+
+
+def composition_view(job: Job) -> dict | None:
+    """The composer's notes for the UI: plan (song map), checks, versions. Types are normalised (the
+    arrangement may come from a hand-edited file)."""
+    from ..compose import CompositionPlan, ComposeRequest, Critique
+    from ..compose.request import ENSEMBLES, GENRES
+
+    meta = job.arrangement.meta if isinstance(job.arrangement.meta, dict) else {}
+    comp = meta.get("composition")
+    if not isinstance(comp, dict):
+        return None
+    plan = CompositionPlan.from_dict(comp["plan"]).to_dict() if isinstance(comp.get("plan"), dict) else None
+    crit = Critique.from_dict(comp["critique"]).to_dict() if isinstance(comp.get("critique"), dict) else None
+    req = ComposeRequest.from_dict(comp.get("request") if isinstance(comp.get("request"), dict) else {})
+    history = []
+    for h in comp.get("history") or []:
+        if isinstance(h, dict):
+            history.append({"version": h.get("version") if isinstance(h.get("version"), int) else len(history) + 1,
+                            "stage": str(h.get("stage") or ""),
+                            "score": h.get("score") if isinstance(h.get("score"), (int, float)) else None,
+                            "grade": str(h.get("grade") or ""), "notes": str(h.get("notes") or ""),
+                            "warnings": [str(w) for w in h.get("warnings") or [] if isinstance(w, str)]})
+    chosen = comp.get("chosen") if isinstance(comp.get("chosen"), int) else len(history) - 1
+    request = req.to_dict()
+    request.pop("inspiration", None)
+    request.update(genre_label=req.genre_label or "おまかせ", ensemble_label=req.ensemble_label,
+                   instrument_ids=req.instrument_ids(), has_lyrics=bool(req.lyrics.strip()))
+    insp = req.inspiration.get("title") if isinstance(req.inspiration.get("title"), str) else ""
+    res = job.result
+    ts = res.grid.time_signature
+    return {"plan": plan, "critique": crit, "history": history, "chosen": chosen,
+            "notes": str(comp.get("notes") or ""), "request": request, "inspiration": insp,
+            "inspiration_facts": [str(f) for f in req.inspiration.get("facts") or [] if isinstance(f, str)],
+            "sections": [dict(s) for s in res.sections],
+            "seconds_per_bar": ts.quarters_per_bar * 60.0 / res.grid.quarter_tempo if res.grid.quarter_tempo else None,
+            "genres": {k: v[0] for k, v in GENRES.items()}, "ensembles": {k: v[0] for k, v in ENSEMBLES.items()}}
+
+
 def refinement_view(job: Job) -> dict | None:
     """Claude's touch-up for the UI: what it changed and which version of the analysis is in use."""
     st = job.refine.get("state")
@@ -315,7 +391,8 @@ def parts_view(job: Job) -> list[dict]:
         for p in job.parts:
             d = p.to_dict()
             d.update(instrument_name=get_instrument(p.instrument).name,
-                     notation_label=NOTATION_LABELS.get(p.notation, p.notation), reason="Claude の編曲",
+                     notation_label=NOTATION_LABELS.get(p.notation, p.notation),
+                     reason="Claude の作曲" if job.kind == "composition" else "Claude の編曲",
                      recommended=True, in_range_ratio=1.0)
             out.append(d)
         return out
@@ -341,6 +418,10 @@ def job_view(job: Job) -> dict:
                             "model": str(a.meta.get("model") or "") or None,
                             "request": _clean_request(request) if isinstance(request, dict) else None,
                             "attempts": attempts if isinstance(attempts, int) else None}
+        if job.kind == "composition" and job.result is not None:
+            comp = composition_view(job)
+            if comp is not None:
+                d["composition"] = comp
     return d
 
 
@@ -398,7 +479,7 @@ def create_app(settings: ServerSettings | None = None) -> FastAPI:
     @app.get("/", response_class=HTMLResponse)
     def index() -> HTMLResponse:
         html = (STATIC / "index.html").read_text(encoding="utf-8")
-        for asset in ("player.js", "editor.js", "app.js", "style.css"):  # content-versioned: never served stale
+        for asset in ("player.js", "editor.js", "app.js", "compose.js", "style.css"):  # content-versioned
             digest = hashlib.sha256((STATIC / asset).read_bytes()).hexdigest()[:12]
             html = html.replace(f'"/static/{asset}"', f'"/static/{asset}?v={digest}"')
         script, cdn = "", ""
@@ -432,7 +513,7 @@ def create_app(settings: ServerSettings | None = None) -> FastAPI:
                 "capture": {"max_seconds": CAPTURE_MAX_SECONDS, "youtube": settings.youtube,
                             "youtube_api": YOUTUBE_API_URL if settings.youtube else None,
                             "youtube_embed": YOUTUBE_EMBED_ORIGIN if settings.youtube else None},
-                "claude": claude_info(settings)}
+                "claude": claude_info(settings), "compose": compose_info()}
 
     # ------------------------------------------------------------------ jobs
     @app.get("/api/jobs")
@@ -579,7 +660,17 @@ def create_app(settings: ServerSettings | None = None) -> FastAPI:
             if not compiled.usable:
                 _error(400, "編曲 JSON に楽譜にできるパートがありません: " + " / ".join(compiled.errors[:3]))
             song = str(source.get("title") or Path(name).stem)
-            job = jobs.new_job("arrangement", f"{song}（{arr.title}）" if arr.title else song)
+            if meta.get("kind") == "composition" and isinstance(meta.get("composition"), dict):
+                from ..compose import recheck
+
+                try:
+                    _, crit, _, _ = recheck(arr)
+                    meta["composition"]["critique"] = crit.to_dict()
+                except BAD_DATA:
+                    pass
+                job = jobs.new_job("composition", arr.title or song)
+            else:
+                job = jobs.new_job("arrangement", f"{song}（{arr.title}）" if arr.title else song)
             job.result, job.parts = result, parts
             usage = meta.get("usage")
             job.arrangement, job.warnings = arr, compiled.problems
@@ -899,6 +990,82 @@ def create_app(settings: ServerSettings | None = None) -> FastAPI:
         jobs.run(job, work, (ArrangeError,))
         return job.summary()
 
+    # ------------------------------------------------------------------ composition
+    def _compose_settings(body: ComposeBody, request: Request):
+        """(request, options, plan of a variation, parent job id); 400 on bad input."""
+        from ..arrange import DEFAULT_MODEL
+        from ..compose import ComposeOptions, ComposeRequest, CompositionPlan, inspiration_of
+
+        req = ComposeRequest(theme=body.theme, genre=body.genre.strip(), ensemble=body.ensemble,
+                             instruments=list(body.instruments), measures=body.measures, key=body.key.strip(),
+                             tempo=body.tempo, time_signature=body.time_signature.strip(),
+                             difficulty=body.difficulty, lyrics_mode=body.lyrics_mode, lyrics=body.lyrics,
+                             motif=body.motif)
+        plan, parent = None, None
+        if body.plan_from:
+            src = _done_job(request, body.plan_from)
+            meta = src.arrangement.meta if src.arrangement is not None and isinstance(src.arrangement.meta, dict) else {}
+            comp = meta.get("composition") if isinstance(meta.get("composition"), dict) else {}
+            if not isinstance(comp.get("plan"), dict):
+                _error(400, "この楽譜には作曲の構想がないため、別案を作れません")
+            plan = CompositionPlan.from_dict(comp["plan"])
+            if plan.problems():
+                _error(400, "保存されている構想が読めません: " + " / ".join(plan.problems()[:2]))
+            req = ComposeRequest.from_dict(comp.get("request") if isinstance(comp.get("request"), dict) else {})
+            parent = src.id
+        elif body.inspired_by:
+            src = _done_job(request, body.inspired_by)
+            if src.kind != "analysis":
+                _error(400, "雰囲気を参考にできるのは、解析した曲だけです")
+            req.inspiration = inspiration_of(src.result, title=src.title)
+            parent = src.id
+        opts = ComposeOptions(model=body.model or DEFAULT_MODEL, effort=body.effort, revisions=body.revisions,
+                              max_repairs=body.max_repairs)
+        try:
+            req.validate()
+            opts.validate()
+        except (ValueError, KeyError) as e:
+            _error(400, str(e).strip("\"'"))
+        return req, opts, plan, parent
+
+    @app.post("/api/compose/prompt")
+    def compose_prompt(body: ComposeBody, request: Request) -> dict:
+        from ..compose import composition_prompt
+
+        req, _, _, _ = _compose_settings(body, request)
+        return composition_prompt(req)
+
+    @app.post("/api/compose")
+    def start_composition(body: ComposeBody, request: Request) -> dict:
+        from ..arrange import ArrangeError
+        from ..compose import compose
+
+        req, opts, plan, parent = _compose_settings(body, request)
+        name = (plan.title if plan is not None else "") or "新しい曲"
+        job = jobs.new_job("composition", f"{name}（{'別案を' if plan is not None else ''}作曲中）", parent=parent)
+        job.stage = "write" if plan is not None else "plan"
+        messages = {"plan": "曲の構想を練っています…", "write": "メロディと伴奏を書いています…",
+                    "check": "楽譜を点検しています…", "revise": "点検結果をもとに推敲しています…", "done": "仕上げています…"}
+        fractions = {"plan": 0.05, "write": 0.25, "revise": 0.6, "done": 0.97}
+
+        def work(j: Job) -> None:
+            report = jobs.progress_fn(j)
+
+            def stage(name: str) -> None:
+                j.stage = name
+                report(messages.get(name, name), fractions.get(name))
+
+            gen = settings.generator_factory(opts) if settings.generator_factory else None
+            out = compose(req, opts, generator=gen, progress=lambda m: report(m), stage=stage, plan=plan)
+            j.result, j.parts, j.arrangement = out.result, out.parts, out.arrangement
+            j.usage, j.warnings = out.usage, out.warnings
+            j.title = out.arrangement.title or out.plan.title or "オリジナル曲"
+            j.stage = "done"
+            j.message = "作曲完了"
+
+        jobs.run(job, work, (ArrangeError,))
+        return job.summary()
+
     return app
 
 
@@ -926,4 +1093,5 @@ def _attachment(body: bytes, filename: str, media: str) -> Response:
     return Response(body, media_type=media, headers={"Content-Disposition": disposition})
 
 
-__all__ = ["ServerSettings", "create_app", "safe_filename", "analysis_view", "instrument_catalog"]
+__all__ = ["ServerSettings", "create_app", "safe_filename", "analysis_view", "instrument_catalog", "compose_info",
+           "composition_view"]

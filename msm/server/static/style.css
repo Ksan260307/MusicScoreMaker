@@ -349,3 +349,110 @@ dialog::backdrop { background: rgba(10, 12, 20, .45); }
 .refine-list li.skipped { opacity: .6; }
 #claude-status.ok { border-color: var(--line); }
 .refine-box .muted, .check.claude-refine .muted { color: var(--muted); }
+
+/* ---------------------------------------------------------------- AI composition */
+.compose-cta { display: flex; align-items: center; justify-content: space-between; gap: 1.5rem; flex-wrap: wrap;
+  background: linear-gradient(120deg, color-mix(in srgb, var(--primary) 12%, var(--card)), var(--card) 60%); }
+.compose-cta .cta-text { flex: 1 1 420px; }
+.compose-cta h2 { font-size: 1.25rem; }
+.compose-cta .hint { margin-bottom: .5rem; }
+.chip.idea { cursor: pointer; background: var(--card); font-size: .85rem; }
+.chip.idea:hover { border-color: var(--primary); color: var(--primary); }
+.idea-row { display: flex; justify-content: flex-end; margin: -.5rem 0 .5rem; }
+#cp-genre-free { margin-top: .25rem; }
+#cp-lyrics { margin-top: .35rem; }
+.chips.selectable button.chip { font: inherit; font-size: .9rem; padding: .25rem .75rem; background: var(--card); color: var(--text); }
+.chips.selectable button.chip.on { background: var(--primary-soft); border-color: var(--primary); color: var(--primary); font-weight: 600; }
+.inspire, .inspire-row { display: flex; align-items: center; justify-content: space-between; gap: .75rem; flex-wrap: wrap;
+  background: var(--primary-soft); border-radius: 8px; padding: .55rem .8rem; margin: .5rem 0 1rem; font-size: .9rem; }
+.inspire-row { background: var(--bg); }
+
+/* the four stages */
+.steps { list-style: none; display: grid; grid-template-columns: repeat(4, 1fr); gap: .5rem; padding: 0; margin: .25rem 0 1rem;
+  counter-reset: step; }
+.steps li { position: relative; display: flex; flex-direction: column; gap: .1rem; padding: .5rem .7rem .5rem 2.3rem;
+  border: 1px solid var(--line); border-radius: 10px; background: var(--card); counter-increment: step; min-width: 0; }
+.steps li::before { content: counter(step); position: absolute; left: .6rem; top: .6rem; width: 1.3rem; height: 1.3rem;
+  border-radius: 50%; display: grid; place-items: center; font-size: .75rem; font-weight: 700;
+  background: var(--bg); color: var(--muted); }
+.steps li b { font-size: .92rem; }
+.steps li span { font-size: .75rem; color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.steps li.done::before { content: "✓"; background: var(--ok); color: #fff; }
+.steps li.now { border-color: var(--primary); background: var(--primary-soft); }
+.steps li.now::before { background: var(--primary); color: var(--primary-ink); animation: pulse 1.2s ease-in-out infinite; }
+.steps li.failed { border-color: var(--danger); }
+.steps li.failed::before { content: "!"; background: var(--danger); color: #fff; }
+.steps.static li::before { background: var(--primary-soft); color: var(--primary); }
+#prog-steps { margin-top: 1rem; }
+@keyframes pulse { 50% { transform: scale(1.15); } }
+@media (max-width: 640px) { .steps { grid-template-columns: repeat(2, 1fr); } }
+
+/* the composer's notes */
+.comp-title { font-size: 1.45rem; }
+.comp-facts .chip { font-size: .82rem; }
+blockquote.concept { margin: .5rem 0 1rem; padding: .6rem 1rem; border-left: 3px solid var(--primary); background: var(--bg);
+  border-radius: 0 8px 8px 0; font-size: .95rem; }
+.songmap-box { margin: 1rem 0; }
+.sm-head { display: flex; align-items: baseline; gap: .75rem; flex-wrap: wrap; }
+.sm-head h3 { margin: 0; }
+.sm-head .hint { margin: 0; }
+.sm-curve { display: block; width: 100%; height: 30px; margin-top: .5rem; }
+.sm-curve path { fill: color-mix(in srgb, var(--primary) 22%, transparent); stroke: var(--primary); stroke-width: 1px;
+  vector-effect: non-scaling-stroke; }
+.songmap { position: relative; display: flex; gap: 3px; min-height: 76px; }
+.sm-sec { display: flex; flex-direction: column; align-items: flex-start; gap: .1rem; min-width: 0; padding: .45rem .55rem;
+  border: 0; border-radius: 6px; text-align: left; color: var(--text); overflow: hidden; transition: transform .1s; }
+.sm-sec:hover:not(:disabled) { transform: translateY(-2px); outline: 2px solid var(--primary); outline-offset: -2px; }
+.sm-sec .sm-name { font-weight: 700; font-size: .9rem; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 100%; }
+.sm-sec .sm-meta, .sm-sec .sm-chords { font-size: .72rem; color: inherit; opacity: .8; white-space: nowrap; overflow: hidden;
+  text-overflow: ellipsis; max-width: 100%; }
+.sm-sec.dyn-0 { background: color-mix(in srgb, var(--primary) 8%, var(--card)); }
+.sm-sec.dyn-1 { background: color-mix(in srgb, var(--primary) 14%, var(--card)); }
+.sm-sec.dyn-2 { background: color-mix(in srgb, var(--primary) 22%, var(--card)); }
+.sm-sec.dyn-3 { background: color-mix(in srgb, var(--primary) 32%, var(--card)); }
+.sm-sec.dyn-4 { background: color-mix(in srgb, var(--primary) 45%, var(--card)); }
+.sm-sec.dyn-5 { background: var(--primary); color: var(--primary-ink); }
+.sm-sec.playing { box-shadow: inset 0 -3px 0 var(--ok); }
+.sm-playhead { position: absolute; top: -4px; bottom: -4px; width: 2px; background: var(--ok); pointer-events: none;
+  border-radius: 1px; transition: left .08s linear; }
+.comp-grid { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1.1fr); gap: 1.25rem; align-items: start; }
+@media (max-width: 860px) { .comp-grid { grid-template-columns: 1fr; } }
+.comp-box h3 { margin-top: .75rem; }
+.motif-roll { display: block; width: 100%; max-width: 420px; height: 72px; background: var(--bg); border-radius: 8px; padding: 6px; }
+.motif-roll rect { fill: var(--primary); }
+.comp-parts { list-style: none; padding: 0; margin: 0; display: flex; flex-direction: column; gap: .35rem; font-size: .9rem; }
+.comp-parts li { display: flex; align-items: baseline; gap: .4rem; flex-wrap: wrap; }
+.comp-parts .muted { color: var(--muted); }
+.lyrics-box summary { font-weight: 700; cursor: pointer; margin: 1rem 0 .5rem; }
+.lyrics { display: grid; grid-template-columns: repeat(auto-fill, minmax(220px, 1fr)); gap: .5rem 1rem; }
+.lyric-sec p { margin: .25rem 0 0; white-space: pre-wrap; }
+.scorecard { border: 1px solid var(--line); border-radius: 10px; padding: .25rem 1rem 1rem; }
+.sc-top { display: flex; gap: 1rem; align-items: center; }
+.sc-top .hint { margin: 0 0 .4rem; }
+.score-ring { --p: 0; flex: 0 0 auto; width: 92px; height: 92px; border-radius: 50%; display: grid; place-content: center;
+  text-align: center; background: radial-gradient(closest-side, var(--card) 78%, transparent 80% 100%),
+  conic-gradient(var(--ok) calc(var(--p) * 1%), var(--line) 0); }
+.score-ring strong { font-size: 1.6rem; line-height: 1; }
+.score-ring span { font-size: .7rem; color: var(--muted); }
+.versions { list-style: none; display: flex; gap: .35rem; flex-wrap: wrap; padding: 0; margin: 0; font-size: .82rem; }
+.versions li { position: relative; display: inline-flex; gap: .3rem; align-items: center; border: 1px solid var(--line);
+  border-radius: 999px; padding: .1rem .55rem; }
+.versions li + li { margin-left: 1.1rem; }
+.versions li + li::before { content: "→"; color: var(--muted); position: absolute; left: -1.05rem; }
+.versions li.chosen { border-color: var(--ok); }
+.versions .v-score { font-weight: 700; }
+.checks { list-style: none; padding: 0; margin: .75rem 0 0; display: flex; flex-direction: column; gap: .2rem; font-size: .88rem; }
+.checks li, .checks summary { display: grid; grid-template-columns: 1.4rem 8.5rem 1fr; gap: .3rem; align-items: baseline; }
+.checks li > details { grid-column: 1 / -1; }
+.checks summary { cursor: pointer; list-style: none; }
+.checks summary::-webkit-details-marker { display: none; }
+.checks .mark { font-weight: 700; text-align: center; }
+.check-good .mark { color: var(--ok); }
+.check-ok .mark { color: var(--muted); }
+.check-warn .mark { color: #c98a00; }
+.checks .c-label { font-weight: 600; }
+.checks .c-detail { color: var(--muted); }
+.findings { margin: .2rem 0 .4rem 1.7rem; padding-left: 1rem; color: var(--text); font-size: .84rem; }
+.comp-notes { margin-top: .75rem; font-size: .9rem; background: var(--bg); border-radius: 8px; padding: .5rem .75rem; }
+.comp-notes p { margin: .2rem 0 0; white-space: pre-wrap; }
+.comp-warnings { margin: .75rem 0; font-size: .88rem; }

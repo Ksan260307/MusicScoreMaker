@@ -362,6 +362,8 @@ def _update_note(st: _State, op: dict) -> None:
         velocity = vel if vel is not None else e.velocity
         _remove(v, e, pitch, drum)
         _insert(st, p, to_voice, to_tick, min(d, st.total - to_tick), to_pitch, to_drum, velocity)
+        if tick in p.lyrics and to_tick not in p.lyrics and not any(x.tick == tick for x in v.events):
+            p.lyrics[to_tick] = p.lyrics.pop(tick)  # the sung syllable moves with its note
     st.touch(p, v, to_voice)
 
 

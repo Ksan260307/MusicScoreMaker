@@ -10,7 +10,7 @@ const FAMILY_LABELS = {
   strings: "弦楽器", wind: "木管楽器", brass: "金管楽器", drums: "ドラム",
 };
 const STATUS_LABELS = { queued: "待機中", running: "実行中", done: "完了", error: "失敗", cancelled: "中止" };
-const JOB_KIND_LABELS = { analysis: "解析", arrangement: "Claude のアレンジ" };
+const JOB_KIND_LABELS = { analysis: "解析", arrangement: "Claude のアレンジ", composition: "✨ AI 作曲" };
 const CHORD_PREVIEW_BARS = 48;
 
 const state = {
@@ -185,6 +185,7 @@ async function init() {
   setupParts();
   setupScore();
   setupArrange();
+  if (typeof setupCompose === "function") setupCompose();
   setupClaudeRefine();
   setupHistory();
   $("#btn-new").addEventListener("click", () => { location.hash = ""; route(); });
@@ -195,13 +196,16 @@ async function init() {
 
 function route() {
   const m = location.hash.match(/^#\/job\/([0-9a-f]{12})$/);
-  if (m && cap.active) abortCapture("別の画面を開いたため、取り込みをやめました。");
+  const composing = location.hash === "#/compose" && typeof showCompose === "function";
+  if ((m || composing) && cap.active) abortCapture("別の画面を開いたため、取り込みをやめました。");
   if (m) openJob(m[1]);
+  else if (composing) showCompose();
   else showHome();
 }
 
 function hideJobCards() {
-  for (const id of ["#sec-progress", "#sec-analysis", "#sec-arrinfo", "#sec-parts", "#sec-score", "#sec-arrange"]) show(id, false);
+  for (const id of ["#sec-progress", "#sec-analysis", "#sec-arrinfo", "#sec-parts", "#sec-score", "#sec-arrange",
+    "#sec-compose", "#sec-compose-cta"]) show(id, false);
   dropScorePlayer();
   dropEditor();
 }
@@ -211,6 +215,7 @@ function showHome() {
   state.job = null;
   hideJobCards();
   show("#sec-input");
+  show("#sec-compose-cta", !!state.info.compose);
   renderRecent();
   document.title = "Music Score Maker";
 }
@@ -902,6 +907,8 @@ async function openJob(id) {
   }
   if (token !== state.pollToken) return;
   show("#sec-input", false);
+  show("#sec-compose", false);
+  show("#sec-compose-cta", false);
   if (job.status === "queued" || job.status === "running") {
     renderProgress(job);
     pollJob(id, token);
@@ -943,6 +950,7 @@ function renderProgress(job) {
   const active = job.status === "queued" || job.status === "running";
   const fill = $("#prog-fill");
   const indeterminate = active && job.kind === "arrangement";
+  if (typeof renderComposeSteps === "function") renderComposeSteps(job);
   fill.classList.toggle("indeterminate", indeterminate);
   fill.style.width = `${Math.round((job.progress || 0) * 100)}%`;
   let msg = job.status === "queued" ? "順番を待っています…" : job.message;
@@ -979,7 +987,7 @@ function renderDone(job) {
     state.showAllChords = false;
     $("#show-all-parts").checked = false;
     $("#sc-title").value = job.title;
-    $("#sc-composer").value = "";
+    $("#sc-composer").value = job.kind === "composition" ? "Claude（AI 作曲）" : "";
     $("#sc-arranger").value = job.kind === "arrangement" ? "Claude" : "";
     $("#parts-error").textContent = "";
   }
@@ -1003,9 +1011,9 @@ function stat(label, value, sub) {
 function renderAnalysis(job) {
   const a = job.analysis;
   const sec = $("#sec-analysis");
-  const isArr = job.kind === "arrangement";
+  const isArr = job.kind !== "analysis";
   const head = h("div", { class: "card-head" },
-    h("h2", {}, isArr ? "曲の情報（アレンジ後）" : "解析結果"),
+    h("h2", {}, job.kind === "composition" ? "曲の情報" : isArr ? "曲の情報（アレンジ後）" : "解析結果"),
     h("div", { class: "downloads" }, h("a", { href: `/api/jobs/${job.id}/analysis.json`, download: "" }, "解析結果 JSON")));
   const others = a.key.candidates.filter((k) => k !== a.key.name).slice(0, 3);
   const stats = h("div", { class: "stats" },
@@ -1065,6 +1073,7 @@ function renderArrangementInfo(job) {
   const sec = $("#sec-arrinfo");
   const arr = job.arrangement;
   if (!arr) { show(sec, false); return; }
+  if (job.composition && typeof renderCompositionInfo === "function") { renderCompositionInfo(job); return; }
   const u = arr.usage || {};
   const usage = [];
   if (u.input_tokens != null) usage.push(`入力 ${fmtInt(u.input_tokens)}`);
@@ -1633,7 +1642,9 @@ function arrangeBody() {
 
 function renderArrangeCard(job) {
   const sec = $("#sec-arrange");
-  $("h2", sec).textContent = job.kind === "arrangement" ? "この編曲をもとに Claude でアレンジ" : "Claude でアレンジ";
+  $("h2", sec).textContent = job.kind === "arrangement" ? "この編曲をもとに Claude でアレンジ"
+    : job.kind === "composition" ? "この曲を Claude でアレンジ" : "Claude でアレンジ";
+  show("#ar-inspire", job.kind === "analysis" && !!state.info.compose);
   $("#ar-measures").placeholder = `全体（${job.analysis.measures} 小節）`;
   $("#arrange-error").textContent = "";
   show(sec);
@@ -1691,7 +1702,8 @@ function setupHistory() {
 function jobItem(j, onOpen) {
   const badge = j.status === "done" ? "badge ok" : (j.status === "error" ? "badge err" : "badge gray");
   return h("button", { type: "button", class: "job-item", onclick: onOpen },
-    h("span", { class: j.kind === "arrangement" ? "badge" : "badge gray" }, j.kind === "arrangement" ? "アレンジ" : "解析"),
+    h("span", { class: j.kind === "analysis" ? "badge gray" : "badge" },
+      { arrangement: "アレンジ", composition: "作曲" }[j.kind] || "解析"),
     h("span", { class: "title", title: j.title }, j.title),
     j.status !== "done" ? h("span", { class: badge }, STATUS_LABELS[j.status] || j.status) : null,
     h("span", { class: "time" }, ago(j.created)));

@@ -11,10 +11,15 @@ length, a chord progression and parts whose notes are written per bar in the bar
 Both go back to Claude for a repair round; what remains after that becomes score warnings.
 :func:`arrangement_result` packs the compiled arrangement into an :class:`AnalysisResult` with one
 part setting per arranged part, so ``build_score`` renders it like any analysed song.
+
+Optional extras (written by the composer, :mod:`msm.compose`): ``sections`` — rehearsal marks with a
+dynamic each (the notes of a section are played at that dynamic, with light metric accents) — and
+sung syllables in the bar text (``0:E4:1:さ``), which become lyrics under the notes.
 """
 
 from __future__ import annotations
 
+import bisect
 import json
 import math
 from dataclasses import asdict, dataclass, field
@@ -28,6 +33,10 @@ from ..score.notation import MeterContext
 from ..theory import Key, TimeSignature, note_name
 from .text import fmt_quarters, parse_bar_spec, parse_chords, parse_drums, parse_pitched
 
+DYNAMICS = ("pp", "p", "mp", "mf", "f", "ff")
+DYNAMIC_VELOCITY = {"pp": 42, "p": 54, "mp": 66, "mf": 80, "f": 96, "ff": 110}
+MAX_SECTION_NAME = 30
+
 ARRANGEMENT_FORMAT = "msm-arrangement/1"
 ROLES = ("melody", "bass", "harmony", "drums")
 NOTATIONS = tuple(NOTATION_LABELS)
@@ -35,6 +44,20 @@ TIME_SIGNATURES = ("2/4", "3/4", "4/4", "5/4", "6/4", "3/8", "6/8", "9/8", "12/8
 MAX_MEASURES = 512
 MIN_TEMPO, MAX_TEMPO = 20.0, 320.0
 MAX_LISTED = 6  # problems listed per kind and part before summarising the rest
+
+SECTIONS_SCHEMA: dict = {
+    "type": "array",
+    "items": {
+        "type": "object",
+        "properties": {
+            "bar": {"type": "integer", "description": "セクションの開始小節"},
+            "name": {"type": "string", "description": "セクション名（例: イントロ, Aメロ, サビ）"},
+            "dynamic": {"type": "string", "enum": [*DYNAMICS, ""], "description": "強弱（変えなければ空文字列）"},
+        },
+        "required": ["bar", "name", "dynamic"],
+        "additionalProperties": False,
+    },
+}
 
 _BAR_ITEM = {
     "type": "object",
@@ -105,6 +128,13 @@ class ChordBars:
 
 
 @dataclass
+class SectionMark:
+    bar: int  # first bar of the section (1-based)
+    name: str = ""
+    dynamic: str = ""  # pp .. ff, "" = unchanged
+
+
+@dataclass
 class ArrangedPart:
     name: str
     instrument: str
@@ -124,6 +154,7 @@ class Arrangement:
     measures: int
     chords: list[ChordBars] = field(default_factory=list)
     parts: list[ArrangedPart] = field(default_factory=list)
+    sections: list[SectionMark] = field(default_factory=list)  # rehearsal marks and dynamics (optional)
     meta: dict = field(default_factory=dict)  # request, model, usage, source (not sent to / written by Claude)
 
     def to_dict(self) -> dict:
@@ -162,7 +193,10 @@ class Arrangement:
                    time_signature=s(d.get("time_signature"), "4/4"), tempo=num(d.get("tempo"), 0.0),
                    measures=num(d.get("measures"), 0),
                    chords=[ChordBars(s(c.get("bars")), s(c.get("chords"))) for c in items(d.get("chords"))],
-                   parts=parts, meta=dict(d.get("meta") or {}))
+                   parts=parts,
+                   sections=[SectionMark(num(x.get("bar"), 0), s(x.get("name")), s(x.get("dynamic")))
+                             for x in items(d.get("sections"))],
+                   meta=dict(d.get("meta") or {}))
 
     def save(self, path: str | Path) -> Path:
         p = Path(path)
@@ -193,6 +227,7 @@ class CompiledArrangement:
     parts: list[CompiledPart]
     errors: list[str] = field(default_factory=list)
     issues: list[str] = field(default_factory=list)
+    sections: list[tuple[int, str, str]] = field(default_factory=list)  # (tick, name, dynamic)
 
     @property
     def problems(self) -> list[str]:
@@ -266,7 +301,54 @@ def compile_arrangement(arr: Arrangement, fallback_key: Key | None = None, diffi
             parts.append(cp)
     if not arr.parts:
         errors.append("パートがありません（parts に 1 つ以上のパートを書いてください）")
-    return CompiledArrangement(key, ts, tempo, measures, bar, chart, parts, errors, issues)
+    sections = _compile_sections(arr.sections, measures, bar, issues)
+    _apply_dynamics(parts, sections, MeterContext.of(ts))
+    return CompiledArrangement(key, ts, tempo, measures, bar, chart, parts, errors, issues, sections)
+
+
+def _compile_sections(marks: list[SectionMark], measures: int, bar: int, issues: list[str]
+                      ) -> list[tuple[int, str, str]]:
+    out: dict[int, tuple[int, str, str]] = {}
+    adj = _Problems(issues, "sections: ")
+    for m in marks:
+        if not 1 <= m.bar <= measures:
+            adj.add(f"開始小節 {m.bar} は範囲外のため無視しました（1〜{measures}）")
+            continue
+        name = " ".join(str(m.name).split())[:MAX_SECTION_NAME]
+        dyn = m.dynamic.strip().lower()
+        if dyn and dyn not in DYNAMICS:
+            adj.add(f"強弱 {m.dynamic!r} は使えないため無視しました（{', '.join(DYNAMICS)}）")
+            dyn = ""
+        out[m.bar] = ((m.bar - 1) * bar, name, dyn)  # a later mark of the same bar replaces the earlier one
+    adj.close()
+    return [out[b] for b in sorted(out)]
+
+
+def _apply_dynamics(parts: list["CompiledPart"], sections: list[tuple[int, str, str]], meter: MeterContext
+                    ) -> None:
+    """Velocities from the sections' dynamics, with light accents on the bar's first beat and on beats."""
+    marks = [(t, d) for t, _, d in sections if d]
+    if not marks:
+        return
+    starts = [t for t, _ in marks]
+
+    def level(tick: int) -> int:
+        i = bisect.bisect_right(starts, tick) - 1
+        return DYNAMIC_VELOCITY[marks[i][1]] if i >= 0 else DYNAMIC_VELOCITY["mf"]
+
+    def accent(tick: int) -> int:
+        if tick % meter.bar == 0:
+            return 6
+        return 2 if tick % meter.ticks_per_beat == 0 else -3
+
+    for cp in parts:
+        for t in (cp.track, cp.lower):
+            if t is None:
+                continue
+            for n in t.q_notes:
+                n.velocity = max(1, min(127, level(n.tick) + accent(n.tick)))
+            for h in t.q_drum_hits:
+                h.velocity = max(1, min(127, level(h.tick) + 10 + accent(h.tick)))
 
 
 def _unique(pid: str, used: set[str]) -> str:
@@ -328,9 +410,9 @@ def _compile_part(p: ArrangedPart, index: int, arr: Arrangement, measures: int, 
         errors.append(f"{where}楽器 {p.instrument!r} は使えません（{', '.join(INSTRUMENTS)}）")
         return None
     notation = p.notation
-    if notation not in inst.notations:
+    if notation not in inst.arrangement_notations:
         issues.append(f"{where}{inst.name} は記譜法 {notation!r} に対応していないため {inst.default_notation} にしました"
-                      f"（対応: {', '.join(inst.notations)}）")
+                      f"（対応: {', '.join(inst.arrangement_notations)}）")
         notation = inst.default_notation
     role = p.role if p.role in ROLES else ""
     if inst.id == "drums":
@@ -356,6 +438,7 @@ def _compile_part(p: ArrangedPart, index: int, arr: Arrangement, measures: int, 
 
     errs, adj = _Problems(errors, where), _Problems(issues, where)
     notes: dict[int, list[tuple[int, int, int]]] = {}
+    sung: dict[int, list[tuple[int, str]]] = {}
     lower: dict[int, list[tuple[int, int, int]]] = {}
     hits: dict[int, list[tuple[int, str]]] = {}
     grand = notation == "grand"
@@ -374,6 +457,7 @@ def _compile_part(p: ArrangedPart, index: int, arr: Arrangement, measures: int, 
             parsed = parse_pitched(entry.notes, bar)
             for b in bars:
                 notes[b] = parsed.notes
+                sung[b] = parsed.lyrics
             if entry.lower.strip():
                 low = parse_pitched(entry.lower, bar)
                 for msg in low.errors:
@@ -419,6 +503,10 @@ def _compile_part(p: ArrangedPart, index: int, arr: Arrangement, measures: int, 
         _check_polyphony(q_lower, inst, where + "左手: ", issues, grand, bar)
     kind = role
     track = SourceTrack(name, kind, label=label, engine="claude", q_notes=q_notes)
+    if any(sung.values()):
+        onsets = {n.tick for n in q_notes}
+        track.lyrics = {t: s for b in sorted(sung) for t, s in (((b - 1) * bar + t, s) for t, s in sung[b])
+                        if t in onsets}
     cfg.source = name
     lower_track = None
     if grand and q_lower:
@@ -498,11 +586,13 @@ def arrangement_result(arr: Arrangement, compiled: CompiledArrangement, source: 
               for c in compiled.chart]
     src = dict(source or {})
     src["arrangement"] = arr.title
+    sections = [{"bar": t // compiled.bar_ticks + 1, "tick": t, "name": name, "dynamic": dyn}
+                for t, name, dyn in compiled.sections]
     result = AnalysisResult(
         source=src, duration=seconds, grid=grid, rhythm={}, key=compiled.key, key_confidence=1.0,
         key_candidates=[(compiled.key.name, 1.0)], chords=chords, chord_chart=list(compiled.chart), tracks=tracks,
         separation={}, engines={"arrangement": arr.meta.get("model", "claude")},
-        options={}, warnings=list(compiled.problems))
+        options={}, warnings=list(compiled.problems), sections=sections)
     return result, configs
 
 
@@ -512,6 +602,6 @@ def describe_part(cfg: PartConfig) -> str:
     return f"{cfg.name}: {inst.name} / {NOTATION_LABELS.get(cfg.notation, cfg.notation)}{extra}"
 
 
-__all__ = ["ARRANGEMENT_FORMAT", "ARRANGEMENT_SCHEMA", "Arrangement", "ArrangedPart", "BarText", "ChordBars",
-           "CompiledArrangement", "CompiledPart", "compile_arrangement", "arrangement_result", "describe_part",
-           "fmt_quarters"]
+__all__ = ["ARRANGEMENT_FORMAT", "ARRANGEMENT_SCHEMA", "SECTIONS_SCHEMA", "DYNAMICS", "DYNAMIC_VELOCITY",
+           "Arrangement", "ArrangedPart", "BarText", "ChordBars", "SectionMark", "CompiledArrangement",
+           "CompiledPart", "compile_arrangement", "arrangement_result", "describe_part", "fmt_quarters"]

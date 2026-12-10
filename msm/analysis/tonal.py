@@ -51,6 +51,14 @@ def pitch_class_profile_from_notes(notes: list[NoteEvent]) -> np.ndarray:
     return pcp
 
 
+# chord_key_evidence: weights of the diatonic share, the tonic chord's share and the first / last chords,
+# and how much tonic share counts as "all" (1 / TONIC_SHARE_FULL)
+# (0.5, 0.3, 0.2) -> (0.6, 0.2, 0.2), key with the tonal stage re-run: GuitarSet 69.5 -> 70.7 %, BabySlakh 77.8 -> 78.6 %
+KEY_EVIDENCE_WEIGHTS = (0.6, 0.2, 0.2)
+TONIC_SHARE_FULL = 0.4
+KEY_END_WEIGHTS = (0.4, 0.6)  # first chord, last chord
+
+
 def chord_key_evidence(chords: list[ChordSegment], key: Key) -> float:
     """How well a chord sequence fits ``key`` (0..1): diatonic share, tonic share, final chord."""
     total = sum(c.end - c.start for c in chords if c.chord is not None)
@@ -72,10 +80,14 @@ def chord_key_evidence(chords: list[ChordSegment], key: Key) -> float:
     first = voiced[0].chord.simplify("triad") if voiced else None
     last = voiced[-1].chord.simplify("triad") if voiced else None
     ends = 0.0
-    for ch, w in ((first, 0.4), (last, 0.6)):
+    for ch, w in zip((first, last), KEY_END_WEIGHTS):
         if ch is not None and ch.root == key.tonic and ch.quality == tonic_q:
             ends += w
-    return 0.5 * dia / total + 0.3 * min(1.0, 2.5 * ton / total) + 0.2 * ends
+    wd, wt, we = KEY_EVIDENCE_WEIGHTS
+    return wd * dia / total + wt * min(1.0, ton / total / TONIC_SHARE_FULL) + we * ends
+
+
+KEY_CHORD_WEIGHT = 2.5  # chord-sequence evidence (chord_key_evidence) against the profile correlations
 
 
 def estimate_key(feats: AudioFeatures | None = None, notes: list[NoteEvent] | None = None,
@@ -97,7 +109,7 @@ def estimate_key(feats: AudioFeatures | None = None, notes: list[NoteEvent] | No
         score /= weight
     if chords:
         ev = np.array([chord_key_evidence(chords, k) for k in ALL_KEYS])
-        score = score + 2.5 * (ev - ev.mean())
+        score = score + KEY_CHORD_WEIGHT * (ev - ev.mean())
     order = np.argsort(-score)
     best = ALL_KEYS[int(order[0])]
     second = float(score[order[1]]) if score.size > 1 else 0.0
@@ -141,6 +153,39 @@ class ChordParams:
     bass_fifth_weight: float = 0.75  # bass evidence of a triad's fifth relative to its root
     bass_third_weight: float = 0.6
     melody_attenuation: float = 0.5  # see recognize_chords(melody_notes=...)
+    # A single line (a solo, an arpeggio) spells its chord over a bar rather than within each beat:
+    # below this mean polyphony the chord changes mostly on downbeats (see for_texture)
+    sparse_polyphony: float = 1.4
+    sparse_p_change_halfbar: float = 0.1
+    sparse_p_change_other: float = 0.015
+    sparse_melody_attenuation: float = 0.0
+
+    def for_texture(self, polyphony: float) -> "ChordParams":
+        """These settings adapted to the texture: ``polyphony`` = mean number of sounding notes."""
+        if polyphony <= 0 or polyphony >= self.sparse_polyphony:
+            return self
+        from dataclasses import replace
+
+        return replace(self, p_change_halfbar=self.sparse_p_change_halfbar,
+                       p_change_other=self.sparse_p_change_other,
+                       melody_attenuation=self.sparse_melody_attenuation)
+
+
+def mean_polyphony(notes: list[NoteEvent]) -> float:
+    """Mean number of notes sounding while any note sounds (0 without notes)."""
+    if not notes:
+        return 0.0
+    edges = sorted([(n.start, 1) for n in notes] + [(n.end, -1) for n in notes])
+    busy = total = 0.0
+    depth = 0
+    last = edges[0][0]
+    for t, d in edges:
+        if depth > 0:
+            busy += t - last
+            total += depth * (t - last)
+        depth += d
+        last = t
+    return float(total / busy) if busy > 0 else 0.0
 
 
 def _beat_boundaries(grid: BeatGrid, duration: float) -> tuple[np.ndarray, np.ndarray]:

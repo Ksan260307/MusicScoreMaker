@@ -4,6 +4,7 @@ One string per bar, tokens separated by spaces. Positions and lengths are in qua
 from the start of the bar: ``0``, ``0.5``, ``1.25``, ``1/3``, ``4/3``, ``1+1/3`` ...
 
   pitched   ``start:pitches:length``   ``0:C4:1 1:E4+G4:0.5 1.5:G4:2.5``
+            ``start:pitch:length:lyric``  a sung syllable under the note: ``0:E4:1:さ 1:G4:1:くら``
   drums     ``start:instruments``      ``0:kick+hihat 0.5:hihat 1:snare+hihat``
   chords    ``start:symbol``           ``0:C 2:G7/B 3:N.C.``
 
@@ -42,6 +43,7 @@ class ParsedBar:
     """Events of one bar in ticks relative to the bar start, plus problems found while parsing."""
 
     notes: list[tuple[int, int, int]] = field(default_factory=list)  # (tick, dur, pitch)
+    lyrics: list[tuple[int, str]] = field(default_factory=list)  # (tick, syllable) of sung notes
     hits: list[tuple[int, str]] = field(default_factory=list)  # (tick, drum instrument)
     chords: list[tuple[int, Chord | None]] = field(default_factory=list)  # (tick, chord or N.C.)
     errors: list[str] = field(default_factory=list)  # tokens that could not be read (skipped)
@@ -145,6 +147,10 @@ def parse_pitched(text: str, bar_ticks: int) -> ParsedBar:
     out = ParsedBar()
     for tok in _tokens(text):
         parts = tok.split(":")
+        lyric = ""
+        if len(parts) >= 4:  # start:pitch:length:lyric (a lyric may itself contain ':')
+            lyric = clean_lyric(":".join(parts[3:]))
+            parts = parts[:3]
         if len(parts) != 3:
             out.errors.append(f"{tok!r}: 「開始:音高:長さ」の形式ではありません（例: 0:C4:1、和音は 0:C4+E4+G4:2）")
             continue
@@ -166,6 +172,8 @@ def parse_pitched(text: str, bar_ticks: int) -> ParsedBar:
         if not names:
             out.errors.append(f"{tok!r}: 音高がありません")
             continue
+        if lyric and not any(t == tick for t, _ in out.lyrics):
+            out.lyrics.append((tick, lyric))
         for name in names:
             try:
                 pitch = parse_note_name(name)
@@ -177,6 +185,15 @@ def parse_pitched(text: str, bar_ticks: int) -> ParsedBar:
                 continue
             out.notes.append((tick, dur, pitch))
     return out
+
+
+LYRIC_MAX = 24  # characters of one syllable
+
+
+def clean_lyric(text: str) -> str:
+    """A syllable as written under a note: control characters and spaces removed, length limited."""
+    s = re.sub(r"[\x00-\x20\x7f\u3000]", "", text)
+    return s[:LYRIC_MAX]
 
 
 def drum_instrument(name: str) -> str | None:
@@ -235,15 +252,25 @@ def pitch_name(pitch: int, key: Key | None = None) -> str:
     return note_name(pitch, prefer_flats=bool(key and key.prefer_flats))
 
 
-def fmt_pitched(notes: list[QNote], bar_start: int, key: Key | None = None) -> str:
-    """Notes starting in a bar -> bar text; notes struck together with the same length form one chord token."""
+def fmt_pitched(notes: list[QNote], bar_start: int, key: Key | None = None,
+                lyrics: dict[int, str] | None = None) -> str:
+    """Notes starting in a bar -> bar text; notes struck together with the same length form one chord token.
+
+    ``lyrics`` (absolute tick -> syllable): written as the fourth field of the first token at that tick.
+    """
     groups: dict[tuple[int, int], list[int]] = {}
     for n in notes:
         groups.setdefault((n.tick - bar_start, n.dur), []).append(n.pitch)
     toks = []
+    sung: set[int] = set()
     for (t, d), pitches in sorted(groups.items()):
         names = "+".join(pitch_name(p, key) for p in sorted(set(pitches)))
-        toks.append(f"{fmt_quarters(t)}:{names}:{fmt_quarters(d)}")
+        tok = f"{fmt_quarters(t)}:{names}:{fmt_quarters(d)}"
+        syl = (lyrics or {}).get(bar_start + t)
+        if syl and t not in sung:
+            sung.add(t)
+            tok += f":{syl}"
+        toks.append(tok)
     return " ".join(toks)
 
 

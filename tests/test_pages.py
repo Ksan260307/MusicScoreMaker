@@ -46,6 +46,7 @@ def built_site(bp, tmp_path_factory):
         bp.Variant("guitar-1", "ギター 難易度 1", "やさしい譜面",
                    bp.suggested("melody", "guitar", "staff_tab", "ギター"), difficulty=1),
         bp.Variant("none", "対象なし", "解析結果に無い楽器", bp.suggested("melody", "no-such-instrument", "staff")),
+        bp.Variant("solo", "ソロギター", "ソロギター", bp.suggested("melody", "guitar", "solo"), difficulty=2),
     ])
     mp = pytest.MonkeyPatch()
     mp.setenv("GITHUB_SHA", "0123456789abcdef")
@@ -60,9 +61,12 @@ def built_site(bp, tmp_path_factory):
 def test_site_files(built_site, bp):
     out, _ = built_site
     assert not (out / "stale.txt").exists()  # the old build is replaced, not merged
-    for name in (bp.MARKER, ".nojekyll", "index.html", "assets/site.css", "assets/site.js", "demos/manifest.json",
-                 "demos/tiny/band.musicxml", "demos/tiny/band.mid", "demos/tiny/guitar-1.musicxml"):
+    for name in (bp.MARKER, ".nojekyll", "index.html", "assets/site.css", "assets/site.js", "assets/player.js",
+                 "demos/manifest.json", "demos/tiny/band.musicxml", "demos/tiny/band.mid",
+                 "demos/tiny/guitar-1.musicxml"):
         assert (out / name).is_file(), name
+    # the Web UI's MIDI player, copied as it is
+    assert (out / "assets" / "player.js").read_bytes() == (ROOT / "msm" / "server" / "static" / "player.js").read_bytes()
     assert len(list((out / "demos" / "tiny").glob("input.*"))) == 1
     assert not list((out / "demos" / "tiny").glob("none.*"))  # a variant without parts is skipped
 
@@ -79,11 +83,13 @@ def test_site_manifest(built_site):
     assert demo["analysis"]["source"] == {"type": "synth"}
     for key in ("key", "tempo", "time_signature", "measures", "duration", "chords", "tracks", "warnings"):
         assert key in demo["analysis"], key
-    assert [v["id"] for v in demo["variants"]] == ["band", "guitar-1"]
+    assert [v["id"] for v in demo["variants"]] == ["band", "guitar-1", "solo"]
     for v in demo["variants"]:
         assert (out / v["musicxml"]).is_file() and (out / v["midi"]).is_file()
         assert v["parts"] and all(p["name"] and p["notation_label"] for p in v["parts"])
-        assert isinstance(v["warnings"], list)
+        assert isinstance(v["warnings"], list) and len(v["warnings"]) == len(set(v["warnings"]))
+    solo = demo["variants"][2]
+    assert [(p["instrument"], p["notation"], p["difficulty"]) for p in solo["parts"]] == [("guitar", "solo", 2)]
     guitar = demo["variants"][1]
     assert [p["difficulty"] for p in guitar["parts"]] == [1]
     assert guitar["parts"][0]["instrument"] == "guitar"
@@ -102,8 +108,9 @@ def test_site_index(built_site, bp):
     out, _ = built_site
     html = (out / "index.html").read_text(encoding="utf-8")
     assert "{{" not in html and "<!--OSMD-->" not in html
-    for asset in ("site.css", "site.js"):
+    for asset in ("site.css", "player.js", "site.js"):
         assert re.search(rf'"assets/{asset}\?v=[0-9a-f]{{12}}"', html), asset
+    assert html.index('"assets/player.js') < html.index('"assets/site.js')  # site.js uses the player
     assert f'src="{bp.OSMD_URL}" integrity="{bp.OSMD_INTEGRITY}"' in html
     assert 'href="https://github.com/example/MusicScoreMaker"' in html
     assert "git clone https://github.com/example/MusicScoreMaker.git" in html
@@ -114,7 +121,7 @@ def test_site_index(built_site, bp):
 def test_index_without_repository(bp, tmp_path):
     out = tmp_path / "site"
     (out / "assets").mkdir(parents=True)
-    for asset in ("site.css", "site.js"):
+    for asset in ("site.css", "player.js", "site.js"):
         (out / "assets" / asset).write_text("/* */", encoding="utf-8")
     bp.render_index(out, None)
     html = (out / "index.html").read_text(encoding="utf-8")
@@ -158,6 +165,8 @@ def test_demo_catalog(bp):
         assert all(re.fullmatch(r"[a-z0-9-]+", v) for v in vids)
         assert all(v.difficulty in (None, 1, 2, 3, 4, 5) for v in d.variants)
         bp.SongSpec(**d.spec)  # the spec is valid
+    pop = next(d for d in bp.DEMOS if d.id == "pop")
+    assert "solo-3" in [v.id for v in pop.variants]
 
 
 # ----------------------------------------------------------------------------- the wheel check
@@ -181,7 +190,9 @@ def test_check_wheel(tmp_path):
     make_wheel(bad / "music_score_maker-0.1.0-py3-none-any.whl",
                [n for n in cw.REQUIRED if "static" not in n] + ["tests/test_x.py"], entry_points=None)
     problems = cw.check(bad)
-    assert sum(p.startswith("missing: msm/server/static/") for p in problems) == 3
+    n_static = sum("static" in n for n in cw.REQUIRED)
+    assert n_static >= 5  # page, app, style, MIDI player, score editor
+    assert sum(p.startswith("missing: msm/server/static/") for p in problems) == n_static
     assert "should not be packaged: tests/test_x.py" in problems
     assert "console script 'msm' is not declared" in problems
     assert cw.main([str(bad)]) == 1

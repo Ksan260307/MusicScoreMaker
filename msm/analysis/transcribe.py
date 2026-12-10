@@ -28,12 +28,21 @@ from .features import HOP, SR, AudioFeatures
 @dataclass
 class TranscribeParams:
     onset_threshold: float = 0.5
-    frame_threshold: float = 0.3
+    frame_threshold: float = 0.3  # frame posterior that keeps a note sounding
     min_note_s: float = 0.058
     min_pitch: int = 21
     max_pitch: int = 108
-    melodia_trick: bool = True
+    melodia_trick: bool = True  # also take notes without a detected onset from the leftover frame energy
     energy_tol: int = 11
+
+
+# Polyphonic parts (accompaniment stems, an unseparated recording): notes without an onset are mostly
+# resonances and bleed there (note F: GuitarSet 77.1 -> 78.6 %, BabySlakh stems 36.0 -> 37.5 %). A melody
+# or bass line keeps them: soft attacks (organ, voice) often have no onset peak.
+HARMONY_PARAMS = TranscribeParams(melodia_trick=False)
+# An unseparated recording (a solo guitar) is clean enough for a stricter frame threshold
+# (GuitarSet 78.6 -> 79.9 %); separated stems are not (BabySlakh 37.5 -> 35.7 % at 0.4).
+SOLO_PARAMS = TranscribeParams(melodia_trick=False, frame_threshold=0.4)
 
 
 # ---------------------------------------------------------------------------
@@ -215,19 +224,69 @@ def decode_notes(frames: np.ndarray, onsets: np.ndarray, times: np.ndarray, para
     return notes
 
 
+# Basic Pitch writes notes on the equal-tempered semitones of A = 440 Hz: a recording tuned this far away
+# (in semitones; old recordings, tape speed, a band tuned by ear) is first moved onto them by resampling, as the
+# chroma (AudioFeatures.cqt_mag) and pYIN already are
+TUNING_CORRECTION_MIN = 0.15
+TUNING_CORRECTION = True
+# How much the spectral peaks agree on one tuning (the length of their mean phasor on the semitone circle,
+# 0..1). The "tuning" of drums is noise: drum-only Groove copies 0.01-0.13, music with pitched instruments
+# 0.24-0.90 (GuitarSet, BabySlakh; bench/make_ytlike.py copies). Below it the recording is taken as in tune:
+# correcting a drum recording's noise moved the few notes found in its drums and with them a bar line.
+TUNING_MIN_AGREEMENT = 0.2
+
+
+def tuning_and_agreement(y: np.ndarray, sr: int) -> tuple[float, float]:
+    """(deviation from A = 440 Hz in semitones, -0.5..0.5, as librosa.estimate_tuning; how much the spectral
+    peaks agree on it, 0..1); (0, 0) when it cannot be measured."""
+    import librosa
+
+    try:
+        pitch, mag = librosa.piptrack(y=np.asarray(y, dtype=np.float32), sr=sr, n_fft=2048)
+        has = pitch > 0
+        if not has.any():
+            return 0.0, 0.0
+        freqs = pitch[(mag >= np.median(mag[has])) & has]
+        t = float(librosa.pitch_tuning(freqs, resolution=0.01, bins_per_octave=12))
+        agreement = float(np.abs(np.mean(np.exp(2j * np.pi * 12 * np.log2(freqs / 440.0)))))
+    except Exception:  # pragma: no cover - silent or too short input
+        return 0.0, 0.0
+    return (t, agreement) if np.isfinite(t) and np.isfinite(agreement) else (0.0, 0.0)
+
+
+def estimate_tuning(y: np.ndarray, sr: int) -> float:
+    """Deviation from A = 440 Hz in semitones (-0.5..0.5); 0 when it cannot be measured or the recording has
+    no clear tuning (TUNING_MIN_AGREEMENT: drums)."""
+    t, agreement = tuning_and_agreement(y, sr)
+    return t if agreement >= TUNING_MIN_AGREEMENT else 0.0
+
+
 def transcribe_basic_pitch(y: np.ndarray, sr: int = SR, params: TranscribeParams | None = None,
-                           raw: bool = False) -> list[NoteEvent]:
-    """basic-pitch transcription + ghost-harmonic removal + onset-aware fragment merging."""
+                           raw: bool = False, tuning: float | None = None) -> list[NoteEvent]:
+    """basic-pitch transcription + ghost-harmonic removal + onset-aware fragment merging.
+
+    ``tuning``: the recording's deviation from A = 440 Hz in semitones (None: estimated); see TUNING_CORRECTION.
+    """
+    import librosa
+
     params = params or TranscribeParams()
     model = BasicPitchModel.get()
     if model is None:
         raise RuntimeError("basic-pitch model is not available")
     y = np.asarray(y, dtype=np.float32)
     if sr != BP_SR:
-        import librosa
-
         y = librosa.resample(y, orig_sr=sr, target_sr=BP_SR, res_type="soxr_hq")
-    post, times = model.infer(y)
+    stretch = 1.0
+    if TUNING_CORRECTION:
+        t = estimate_tuning(y, BP_SR) if tuning is None else float(tuning)
+        if abs(t) >= TUNING_CORRECTION_MIN:
+            # played back slower by 2^(t/12), the recording sounds t semitones lower: on A = 440 Hz
+            stretch = 2.0 ** (t / 12.0)
+    if stretch != 1.0:
+        post, times = model.infer(librosa.resample(y, orig_sr=BP_SR, target_sr=BP_SR * stretch, res_type="soxr_hq"))
+        times = times / stretch
+    else:
+        post, times = model.infer(y)
     notes = decode_notes(post["note"], post["onset"], times, params)
     if raw:
         return notes
@@ -511,22 +570,38 @@ GHOST_INTERVALS = (12, 19, 24, 28, 31, 36)
 
 
 def remove_ghost_harmonics(notes: list[NoteEvent], ratio: float = 0.65) -> list[NoteEvent]:
-    """Drop quiet notes at harmonic intervals above a louder simultaneous note."""
+    """Drop quiet notes at harmonic intervals above a louder simultaneous note.
+
+    Only the notes GHOST_INTERVALS below a note that start before it (+30 ms) and still sound when it starts
+    can explain it: they are looked up per pitch in start order, with the running latest end telling where
+    no earlier note can reach (a whole piece no longer compares every pair of notes).
+    """
+    import bisect
+
     if len(notes) < 2:
         return notes
-    keep = []
-    for n in notes:
-        ghost = False
-        for m in notes:
-            if m is n or (n.pitch - m.pitch) not in GHOST_INTERVALS:
+    by_pitch: dict[int, list[NoteEvent]] = {}
+    for m in sorted(notes, key=lambda m: m.start):
+        by_pitch.setdefault(m.pitch, []).append(m)
+    starts = {p: [m.start for m in seq] for p, seq in by_pitch.items()}
+    reach = {p: np.maximum.accumulate([m.end for m in seq]) for p, seq in by_pitch.items()}
+
+    def ghost(n: NoteEvent) -> bool:
+        for iv in GHOST_INTERVALS:
+            p = n.pitch - iv
+            seq = by_pitch.get(p)
+            if not seq:
                 continue
-            ov = min(n.end, m.end) - max(n.start, m.start)
-            if ov > 0.6 * n.duration and n.start >= m.start - 0.03 and n.velocity < ratio * m.velocity:
-                ghost = True
-                break
-        if not ghost:
-            keep.append(n)
-    return keep
+            j = bisect.bisect_right(starts[p], n.start + 0.03) - 1
+            while j >= 0 and reach[p][j] > n.start:
+                m = seq[j]
+                ov = min(n.end, m.end) - max(n.start, m.start)
+                if m is not n and ov > 0.6 * n.duration and n.velocity < ratio * m.velocity:
+                    return True
+                j -= 1
+        return False
+
+    return [n for n in notes if not ghost(n)]
 
 
 def clean_notes(notes: list[NoteEvent], min_duration: float = 0.05, min_velocity: int = 1) -> list[NoteEvent]:

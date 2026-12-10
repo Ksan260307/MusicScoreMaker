@@ -1016,11 +1016,16 @@ function renderAnalysis(job) {
     h("h2", {}, job.kind === "composition" ? "曲の情報" : isArr ? "曲の情報（アレンジ後）" : "解析結果"),
     h("div", { class: "downloads" }, h("a", { href: `/api/jobs/${job.id}/analysis.json`, download: "" }, "解析結果 JSON")));
   const others = a.key.candidates.filter((k) => k !== a.key.name).slice(0, 3);
+  // how sure the analysis is (1 = given by the user: nothing to say)
+  const sure = (what) => {
+    const c = (a.confidence || {})[what];
+    return isArr || c === undefined || c >= 1 ? undefined : `確からしさ ${Math.round(c * 100)}%`;
+  };
   const stats = h("div", { class: "stats" },
     stat("調", a.key.japanese, `${a.key.name}${isArr ? "" : `・確からしさ ${Math.round(a.key.confidence * 100)}%`}`
       + (others.length && !isArr ? `（候補: ${others.join(", ")}）` : "")),
-    stat("テンポ", `♩ = ${a.tempo}`),
-    stat("拍子", a.time_signature),
+    stat("テンポ", `♩ = ${a.tempo}`, sure("tempo")),
+    stat("拍子", a.time_signature, sure("time_signature")),
     stat("小節数", `${a.measures} 小節`),
     stat("長さ", fmtTime(a.duration)),
     a.separation ? stat("音源分離", a.separation) : null);

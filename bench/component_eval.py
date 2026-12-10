@@ -24,6 +24,8 @@ ROOT = Path(__file__).resolve().parents[1]
 for p in (str(ROOT), str(ROOT / "bench")):
     if p not in sys.path:
         sys.path.insert(0, p)
+if os.environ.get("MSM_EVAL_CODE"):  # evaluate a snapshot of the msm package (before anything imports msm)
+    sys.path.insert(0, os.environ["MSM_EVAL_CODE"])
 
 import numpy as np  # noqa: E402
 
@@ -72,7 +74,9 @@ def evaluate(job: tuple[str, str, str, ed.Item]) -> dict | None:
     present = {k for k, v in stem_db.items() if v - mix_db > pl.SILENT_STEM_DB}
     if stage == "rhythm":
         feats = AudioFeatures(mix, SR)
-        grid = analyze_rhythm(feats).grid
+        rr = analyze_rhythm(feats)
+        grid = rr.grid
+        result.rhythm = {k: v for k, v in rr.to_dict().items() if k != "grid"}
         # the beat level and the second bar-line pass use the run's notes, drums and chords, as the pipeline does
         if not (result.options or {}).get("bpm"):
             grid = pl.refine_tempo_level(grid, result.tracks)
@@ -83,17 +87,53 @@ def evaluate(job: tuple[str, str, str, ed.Item]) -> dict | None:
         result.grid = grid
     elif stage == "tonal":
         opts = pl.AnalysisOptions.from_dict(result.options)
-        result.key, _, result.chords = pl.analyze_tonal(mix, stems, present, meta["engine"], result.tracks,
-                                                        result.grid, opts)
+        result.key, key_res, result.chords = pl.analyze_tonal(mix, stems, present, meta["engine"], result.tracks,
+                                                              result.grid, opts)
+        result.key_confidence = key_res.confidence
+        extra = {"key_candidates": [[k.name, round(float(s), 4)] for k, s in key_res.candidates[:6]]}
     elif stage == "drums":
         t = pl.analyze_drums(stems, present, bool(meta["approximate"]), stem_db, mix_db, result.duration)
         result.tracks = [x for x in result.tracks if x.kind != "drums"] + ([t] if t is not None else [])
     rec = {"id": item.id, "dataset": item.dataset, "category": item.category}
+    if stage == "rhythm":  # the scores behind the choices (to fit the confidences on)
+        rec["rhythm"] = {k: result.rhythm.get(k) for k in ("levels", "meter_scores", "tempo_candidates",
+                                                            "subdivision", "time_signature")}
+    elif stage == "tonal":
+        rec.update(extra)
     try:
         rec["analysis"] = rv.analysis_metrics(result, gt)
     except Exception as e:  # noqa: BLE001
         rec["analysis_error"] = f"{type(e).__name__}: {e}"
     return rec
+
+
+# confidence -> correctness pairs whose separation (AUROC) is printed for each stage
+CALIBRATION = {
+    "rhythm": (("tempo_conf", "tempo_ok"), ("meter_conf", "ts_ok")),
+    "tonal": (("key_conf", "key_score"),),
+}
+
+
+def auroc(scores, labels) -> float | None:
+    """Probability that a right answer has a higher confidence than a wrong one (0.5 = says nothing)."""
+    pos = [s for s, ok in zip(scores, labels) if ok]
+    neg = [s for s, ok in zip(scores, labels) if not ok]
+    if not pos or not neg:
+        return None
+    wins = sum((p > n) + 0.5 * (p == n) for p in pos for n in neg)
+    return wins / (len(pos) * len(neg))
+
+
+def calibration(stage: str, recs: list[dict]) -> dict[str, float]:
+    """AUROC of each confidence against its answer being right (key: exactly right) over all items."""
+    out = {}
+    for conf, ok in CALIBRATION.get(stage, ()):
+        rows = [(r["analysis"][conf], r["analysis"][ok]) for r in recs
+                if conf in r.get("analysis", {}) and ok in r.get("analysis", {})]
+        a = auroc([c for c, _ in rows], [(o == 1) if ok == "key_score" else bool(o) for _, o in rows])
+        if a is not None:
+            out[conf] = round(a, 4)
+    return out
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -136,9 +176,12 @@ def main(argv: list[str] | None = None) -> int:
                 cell += f" ({100 * (v - before[group][k]):+.1f})"
             cells.append(cell)
         print(f"  {group} [{s['items']}]: " + ", ".join(cells))
+    calib = calibration(args.stage, recs)
+    if calib:
+        print("  confidence AUROC: " + ", ".join(f"{k} {v:.3f}" for k, v in calib.items()))
     if args.save:
-        Path(args.save).write_text(json.dumps({"summary": summary, "records": recs}, ensure_ascii=False),
-                                   encoding="utf-8")
+        Path(args.save).write_text(json.dumps({"summary": summary, "records": recs, "calibration": calib},
+                                              ensure_ascii=False), encoding="utf-8")
     return 0
 
 

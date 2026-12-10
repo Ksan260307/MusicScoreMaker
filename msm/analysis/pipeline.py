@@ -32,6 +32,7 @@ from ..theory import Key, TimeSignature
 from .drums import DrumParams, transcribe_drums
 from .features import SR, AudioFeatures
 from .grid import TICKS_PER_QUARTER, BeatGrid, complete_beats
+from .inputcheck import check_input
 from .parts import PartSuggestion, suggest_parts
 from .quantize import QuantizeParams, quantize_chords, quantize_drums, quantize_notes
 from .rhythm import RhythmResult, analyze_rhythm, refine_downbeat
@@ -43,6 +44,8 @@ from .tonal import (ChordParams, KeyResult, estimate_key, mean_polyphony, recogn
 from .transcribe import (
     HARMONY_PARAMS,
     SOLO_PARAMS,
+    TUNING_CORRECTION_MIN,
+    TUNING_MIN_AGREEMENT,
     MonoParams,
     TranscribeParams,
     available_engines,
@@ -50,6 +53,7 @@ from .transcribe import (
     monophonize,
     transcribe_mono,
     transcribe_poly,
+    tuning_and_agreement,
 )
 
 ProgressFn = Callable[[str, float], None]  # (stage message, overall fraction 0..1)
@@ -108,6 +112,23 @@ class AnalysisOptions:
         def bad(msg: str):
             raise AnalysisError(msg)
 
+        def number(name: str, label: str, value) -> float | None:
+            if value is None:
+                return None
+            try:
+                x = float(value)
+            except (TypeError, ValueError):
+                bad(f"{label}（{name}）は数値で指定してください: {value!r}")
+            if not math.isfinite(x):
+                bad(f"{label}（{name}）は有限の数値で指定してください")
+            return x
+
+        # numbers given as text (a form, a JSON request) are read as numbers
+        self.bpm = number("bpm", "テンポ", self.bpm)
+        self.offset = number("offset", "開始位置", self.offset) or 0.0
+        self.duration = number("duration", "解析する長さ", self.duration)
+        md = number("max_duration", "最大長", self.max_duration)
+        self.max_duration = 20 * 60.0 if md is None else md
         if self.separation not in SEPARATION_METHODS:
             bad(f"音源分離の方式が不正です: {self.separation!r}（{' / '.join(SEPARATION_METHODS)}）")
         if self.transcription not in ("auto", "basic_pitch", "nmf"):
@@ -162,6 +183,7 @@ class AnalysisResult:
     refinement: dict = field(default_factory=dict)  # Claude's touch-up (msm.arrange.refine): summary, changes
     review: dict = field(default_factory=dict)  # Claude's checks during the analysis (msm.arrange.review)
     sections: list[dict] = field(default_factory=list)  # {"bar", "tick", "name", "dynamic"}: rehearsal marks
+    input: dict = field(default_factory=dict)  # what the input checks measured (msm.analysis.inputcheck)
 
     # ----------------------------------------------------------- accessors
     @property
@@ -178,6 +200,15 @@ class AnalysisResult:
     def tracks_of_kind(self, kind: str) -> list[SourceTrack]:
         return [t for t in self.tracks if t.kind == kind]
 
+    def confidence(self) -> dict:
+        """How sure the analysis is of the tempo, the time signature and the key (0..1; 1 = given by the user).
+        The tempo and meter values are calibrated chances of being right (msm.analysis.rhythm)."""
+        given = self.options or {}
+        return {"tempo": 1.0 if given.get("bpm") else round(float(self.rhythm.get("tempo_confidence", 0.0)), 3),
+                "time_signature": 1.0 if given.get("time_signature")
+                else round(float(self.rhythm.get("meter_confidence", 0.0)), 3),
+                "key": 1.0 if given.get("key") else round(float(self.key_confidence), 3)}
+
     def part_suggestions(self) -> list[PartSuggestion]:
         return suggest_parts(self.tracks, has_chords=any(c.chord is not None for c in self.chord_chart))
 
@@ -190,6 +221,7 @@ class AnalysisResult:
             "key": self.key.to_dict(), "key_name": self.key.name, "key_japanese": self.key.japanese_name,
             "key_confidence": round(self.key_confidence, 3),
             "key_candidates": [[k, round(s, 4)] for k, s in self.key_candidates],
+            "confidence": self.confidence(),
             "chords": [c.to_dict(self.key) for c in self.chords],
             "chord_chart": [c.to_dict(self.key) for c in self.chord_chart],
             "tracks": [t.to_dict() for t in self.tracks],
@@ -199,6 +231,7 @@ class AnalysisResult:
             **({"refinement": self.refinement} if self.refinement else {}),
             **({"review": self.review} if self.review else {}),
             **({"sections": self.sections} if self.sections else {}),
+            **({"input": self.input} if self.input else {}),
         }
 
     @classmethod
@@ -215,7 +248,8 @@ class AnalysisResult:
             engines=d.get("engines", {}), options=d.get("options", {}), warnings=list(d.get("warnings", [])),
             timings=dict(d.get("timings", {})), refinement=dict(d.get("refinement") or {}),
             review=dict(d.get("review") or {}),
-            sections=[dict(s) for s in d.get("sections") or [] if isinstance(s, dict)])
+            sections=[dict(s) for s in d.get("sections") or [] if isinstance(s, dict)],
+            input=dict(d.get("input") or {}))
 
     def save(self, path: str | Path) -> Path:
         p = Path(path)
@@ -342,12 +376,18 @@ def analyze_audio(audio: Audio, options: AnalysisOptions | None = None, progress
     warnings: list[str] = []
 
     prog.start("load", "音声を準備しています")
+    if audio.duration >= opts.max_duration - 0.05:
+        warnings.append(f"音声が最大長（{opts.max_duration / 60:.0f} 分）を超えるため、最初の {opts.max_duration / 60:.0f} 分だけを解析しました。")
+    if opts.offset > 0 and opts.offset >= audio.duration:
+        raise AnalysisError(f"開始位置（{opts.offset:.1f} 秒）が音声の長さ（{audio.duration:.1f} 秒）を超えています")
     if opts.offset > 0 or opts.duration:
         a = int(round(opts.offset * audio.sr))
         b = audio.n_samples if not opts.duration else min(audio.n_samples, a + int(round(opts.duration * audio.sr)))
         audio = Audio(audio.samples[:, a:b], audio.sr)
     if opts.trim_silence:
         audio = trim_silence(audio)
+    audio, checked = check_input(audio, trimmed=opts.trim_silence)
+    warnings.extend(checked.warnings)
     if audio.duration < 2.0:
         raise AnalysisError("音声が短すぎます（2秒以上必要です）")
     if audio.peak() < 1e-4:
@@ -371,6 +411,10 @@ def analyze_audio(audio: Audio, options: AnalysisOptions | None = None, progress
     # --- rhythm
     prog.start("rhythm", "テンポ・拍子・小節線を解析しています")
     feats_mix = AudioFeatures(mix, SR)
+    # semitones from A = 440 Hz (the transcription corrects it: E42) and how clearly the recording has one
+    tuning, agreement = tuning_and_agreement(mix, SR)
+    checked.info["tuning_cents"] = round(100 * tuning)
+    checked.info["tuning_agreement"] = round(agreement, 3)
     rhythm: RhythmResult = analyze_rhythm(feats_mix, time_signature=_parse_ts(opts.time_signature),
                                           bpm_hint=opts.bpm)
     grid = rhythm.grid
@@ -446,11 +490,21 @@ def analyze_audio(audio: Audio, options: AnalysisOptions | None = None, progress
                 warnings.append("ボーカルが検出されなかったため、伴奏の最上声をメロディ候補としました。")
     for t in tracks:
         engines_used[t.name] = t.engine
+    if opts.transcription == "auto" and available_engines()["basic_pitch"] and any(t.engine == "nmf" for t in tracks):
+        warnings.append("採譜モデル（Basic Pitch）の実行に失敗したため、精度の低い簡易方式（NMF）で採譜しました。")
+
+    def optional(stage: str, fn, fallback=None):
+        """Run a stage the rest of the analysis can do without: a failure becomes a warning, not an error."""
+        try:
+            return fn()
+        except Exception as e:  # noqa: BLE001 - any failure of an optional stage
+            warnings.append(f"{stage}に失敗したため、この段を省きました（{type(e).__name__}: {str(e)[:120]}）。")
+            return fallback
 
     # --- drums
     if opts.drums:
         prog.start("drums", "ドラムを採譜しています")
-        t = analyze_drums(stems, present, sep.approximate, stem_db, mix_db, duration)
+        t = optional("ドラムの採譜", lambda: analyze_drums(stems, present, sep.approximate, stem_db, mix_db, duration))
         if t is not None:
             tracks.append(t)
             engines_used["drums"] = t.engine
@@ -459,28 +513,49 @@ def analyze_audio(audio: Audio, options: AnalysisOptions | None = None, progress
     review_steps: list[dict] = []
     if opts.instruments:
         prog.start("instruments", "楽器を聞き分けています")
-        label_instruments(tracks, stems, SR, settle=False)
-        if reviewer is not None and reviewer.wants("instruments") and any(t.kind != "drums" for t in tracks):
-            prog.update("Claude に楽器を確認しています", 0.3)
-            review_steps.append(review_instruments(reviewer, tracks, source or {}, sep.engine, duration))
-        settle_lines(tracks)
-        for t in tracks:
-            if t.instrument_info.get("merged_bass"):  # the bass line went back into its instrument's part
-                t.stats = compute_stats(t.notes, duration, t.stats.rms_db)
+
+        def instruments() -> None:
+            label_instruments(tracks, stems, SR, settle=False)
+            if reviewer is not None and reviewer.wants("instruments") and any(t.kind != "drums" for t in tracks):
+                prog.update("Claude に楽器を確認しています", 0.3)
+                review_steps.append(review_instruments(reviewer, tracks, source or {}, sep.engine, duration))
+            settle_lines(tracks)
+            for t in tracks:
+                if t.instrument_info.get("merged_bass"):  # the bass line went back into its instrument's part
+                    t.stats = compute_stats(t.notes, duration, t.stats.rms_db)
+
+        optional("楽器の聞き分け", instruments)
 
     # --- tonal
     prog.start("tonal", "調とコードを解析しています")
     key, key_res, chords = analyze_tonal(mix, stems, present, sep.engine, tracks, grid, opts)
+    pitched_rate = sum(len(t.notes) for t in tracks if t.kind != "drums" and not t.derived) / max(duration, 1e-6)
+    if pitched_rate < PITCHED_MIN_RATE and not opts.key:
+        key_res.confidence = 0.0  # a key heard in drums: on Groove it said "sure" (1.0) for half the recordings
+        warnings.append("音程のある楽器がほとんど聞こえないため（ドラムだけの録音など）、調とコードは参考になりません。")
+    elif pitched_rate >= PITCHED_MIN_RATE and abs(tuning) >= TUNING_CORRECTION_MIN and agreement >= TUNING_MIN_AGREEMENT:
+        warnings.append(f"録音の音程が A = 440 Hz から約 {100 * tuning:+.0f} セントずれていました"
+                        "（古い録音・テープの回転むら・独自のチューニングなど）。ずれを補正して採譜しています。")
 
     # --- the beat level and the bar lines again, now that the notes, drums and chords are known
     if not opts.bpm:
-        grid = refine_tempo_level(grid, tracks)
-    grid = refine_bar_lines(feats_mix, grid, tracks, chords)
+        grid = optional("テンポの見直し", lambda: refine_tempo_level(grid, tracks), grid)
+    grid = optional("小節線の見直し", lambda: refine_bar_lines(feats_mix, grid, tracks, chords), grid)
     fixed = tuple(k for k, v in (("tempo", opts.bpm), ("time_signature", opts.time_signature)) if v)
     if reviewer is not None and reviewer.wants("rhythm") and len(fixed) < 2:
         prog.update("Claude にテンポと拍子を確認しています", 0.99)
-        grid, step = review_rhythm(reviewer, grid, rhythm, tracks, chords, key, source or {}, fixed, feats_mix)
-        review_steps.append(step)
+        checked_rhythm = optional("Claude によるテンポと拍子の確認", lambda: review_rhythm(
+            reviewer, grid, rhythm, tracks, chords, key, source or {}, fixed, feats_mix))
+        if checked_rhythm is not None:
+            grid, step = checked_rhythm
+            review_steps.append(step)
+
+    warnings += rhythm_doubts(rhythm, grid, opts)
+    if rhythm.tempo_change and rhythm.raw_beats is not None and rhythm.raw_beats.size > 1:
+        scale = grid.tempo * float(np.median(np.diff(rhythm.raw_beats))) / 60.0  # tracked pulse -> written beat
+        a, b = (x * scale for x in rhythm.tempo_change)
+        warnings.append(f"テンポが徐々に{'速く' if b > a else '遅く'}なっています（約 {a:.0f} → {b:.0f} BPM）。"
+                        "楽譜のテンポは平均の値です。")
 
     # --- quantization
     prog.start("quantize", "音符を拍に合わせています")
@@ -489,6 +564,10 @@ def analyze_audio(audio: Audio, options: AnalysisOptions | None = None, progress
         grid.trim_leading(first)
     _quantize_tracks(tracks, grid, opts.quantize, rhythm.subdivision)
     chart = quantize_chords(chords, grid)
+    off = quantize_offset_ms(tracks)
+    if off is not None and off >= QUANTIZE_WARN_MS:
+        warnings.append(f"音符が拍から平均 {off:.0f} ms ずれています。テンポや拍の推定が合っていない可能性があります"
+                        "（テンポや拍子を指定して解析し直すと改善する場合があります）。")
     prog.close()
 
     result = AnalysisResult(
@@ -501,7 +580,7 @@ def analyze_audio(audio: Audio, options: AnalysisOptions | None = None, progress
                     "stems": sorted(stems), "present": sorted(present),
                     "stem_rms_db": {k: round(v - mix_db, 2) for k, v in stem_db.items()}},
         engines={"available": available_engines(), "used": engines_used},
-        options=opts.to_dict(), warnings=warnings, timings=prog.timings)
+        options=opts.to_dict(), warnings=warnings, timings=prog.timings, input=checked.info)
     if review_steps:
         result.review = {"steps": review_steps, "model": str(getattr(reviewer, "model", "")),
                          "usage": dict(getattr(reviewer, "usage", {}) or {})}
@@ -592,6 +671,28 @@ def analyze_drums(stems: dict[str, np.ndarray], present: set[str], approximate: 
     t.stats = SourceStats(note_count=len(hits), rms_db=stem_db["drums"], notes_per_second=len(hits) / duration,
                           active_ratio=_drum_active_ratio(hits, duration))
     return t
+
+
+PITCHED_MIN_RATE = 1.0  # pitched notes per second: drum-only Groove recordings <= 1.5 (median 0.1), music >= 1.7
+TEMPO_DOUBT = 0.5  # below it 60 % of the tempi were wrong (and 1 in 8 recordings get the note): round 6
+METER_DOUBT = 0.5  # below it every time signature was wrong (32 of 32), catching 32 of the 39 wrong ones
+
+
+def rhythm_doubts(rhythm: RhythmResult, grid: BeatGrid, opts: AnalysisOptions) -> list[str]:
+    """Notes on a tempo or time signature the analysis is unsure of, unless the user gave it or a later stage
+    (the snare check, Claude) has decided it again."""
+    out = []
+    if not opts.bpm and rhythm.tempo_confidence < TEMPO_DOUBT and abs(grid.tempo / rhythm.tempo - 1) < 0.04:
+        alt = rhythm.alternative_tempo(grid.tempo)
+        out.append(f"テンポ（約 {grid.tempo:.0f} BPM）は確信が低めです。"
+                   + (f"約 {alt:.0f} BPM の可能性もあります。" if alt and abs(alt / grid.tempo - 1) > 0.1 else "")
+                   + "テンポを指定して解析し直すと確実です。")
+    if (not opts.time_signature and rhythm.meter_confidence < METER_DOUBT
+            and str(grid.time_signature) == str(rhythm.time_signature)):
+        other = "4/4" if str(grid.time_signature) != "4/4" else "ほかの拍子"
+        out.append(f"拍子（{grid.time_signature}）は確信が低めです。{other}の可能性もあります"
+                   "（拍子を指定して解析し直すと確実です）。")
+    return out
 
 
 def analyze_tonal(mix: np.ndarray, stems: dict[str, np.ndarray], present: set[str], engine: str,
@@ -741,6 +842,20 @@ def refine_tempo_level(grid: BeatGrid, tracks: list[SourceTrack]) -> BeatGrid:
     return BeatGrid(beats, grid.beats_per_bar, head, ts, grid.duration)  # bar lines: refine_bar_lines
 
 
+# Mean distance of the played notes from the grid they were written on. Above this the beats are often wrong
+# (GuitarSet / BabySlakh / their YouTube-like copies, 481 recordings: beat F 0.72 below 20 ms, 0.48 at 40-50 ms)
+QUANTIZE_WARN_MS = 40.0
+
+
+def quantize_offset_ms(tracks: list[SourceTrack]) -> float | None:
+    """Mean onset error of the quantization over the played (not derived, not swung) pitched tracks."""
+    errs = [(t.quantize_report["mean_abs_error_ms"], t.quantize_report["n_events"]) for t in tracks
+            if t.kind != "drums" and not t.derived and (t.quantize_report or {}).get("n_events")
+            and not t.quantize_report.get("swing")]
+    total = sum(n for _, n in errs)
+    return sum(e * n for e, n in errs) / total if total else None
+
+
 def _first_event_time(tracks: list[SourceTrack]) -> float | None:
     times = [n.start for t in tracks for n in t.notes] + [h.time for t in tracks for h in t.drum_hits]
     return min(times) if times else None
@@ -780,12 +895,19 @@ def analyze_midi(path: str | Path, options: AnalysisOptions | None = None,
         felt = np.interp(np.arange(n_felt) * ts.beat_quarters / q_per_beat_midi, np.arange(q_times.size), q_times)
     if felt.size < 2:
         felt = np.array([0.0, 60.0 / max(mid.tempo, 1.0) * ts.beat_quarters])
-    grid = BeatGrid(felt, ts.beats_per_bar, 0, ts, duration)
+    midi_tracks, tempo_changes, downbeat = mid.tracks, list(mid.tempo_changes), 0
+    if opts.offset > 0 or opts.duration:  # an excerpt, as for audio
+        if opts.offset >= duration:
+            raise AnalysisError(f"開始位置（{opts.offset:.1f} 秒）が MIDI の長さ（{duration:.1f} 秒）を超えています")
+        midi_tracks, tempo_changes, felt, downbeat, duration = _midi_excerpt(
+            mid.tracks, mid.tempo_changes, felt, ts.beats_per_bar, opts.offset,
+            min(duration, opts.offset + opts.duration) if opts.duration else duration)
+    grid = BeatGrid(felt, ts.beats_per_bar, downbeat, ts, duration)
 
     prog.start("transcribe", "トラックを整理しています")
     tracks: list[SourceTrack] = []
     used_names: set[str] = set()
-    for i, mt in enumerate(mid.tracks):
+    for i, mt in enumerate(midi_tracks):
         base = (mt.name or f"track{i + 1}").strip() or f"track{i + 1}"
         name = base
         k = 2
@@ -842,12 +964,36 @@ def analyze_midi(path: str | Path, options: AnalysisOptions | None = None,
         source={"type": "midi", "name": Path(path).name}, duration=duration, grid=grid,
         rhythm={"tempo": round(grid.tempo, 3), "tempo_confidence": 1.0, "meter_confidence": 1.0,
                 "subdivision": "binary", "time_signature": str(ts),
-                "tempo_changes": [[round(t, 4), round(b, 3)] for t, b in mid.tempo_changes]},
+                "tempo_changes": [[round(t, 4), round(b, 3)] for t, b in tempo_changes]},
         key=key, key_confidence=key_res.confidence,
         key_candidates=[(k.name, float(s)) for k, s in key_res.candidates],
         chords=chords, chord_chart=chart, tracks=tracks, separation={"engine": "midi", "approximate": False},
         engines={"used": {t.name: t.engine for t in tracks}}, options=opts.to_dict(), warnings=[],
         timings=prog.timings)
+
+
+def _midi_excerpt(tracks, tempo_changes, felt: np.ndarray, beats_per_bar: int, start: float, end: float):
+    """The part [start, end) of a MIDI file, moved to start at 0: (tracks, tempo changes, felt beats, downbeat
+    index, duration). Notes sounding across the edges are cut at them; the bars keep their place."""
+    from dataclasses import replace
+
+    from ..model import DrumHit
+
+    out = []
+    for mt in tracks:
+        notes = [NoteEvent(max(n.start, start) - start, min(n.end, end) - start, n.pitch, n.velocity, n.confidence)
+                 for n in mt.notes if n.end > start and n.start < end and min(n.end, end) - max(n.start, start) > 1e-3]
+        hits = [DrumHit(h.time - start, h.instrument, h.velocity) for h in mt.drum_hits if start <= h.time < end]
+        out.append(replace(mt, notes=notes, drum_hits=hits))
+    before = [bpm for t, bpm in tempo_changes if t <= start]
+    changes = ([(0.0, before[-1])] if before else []) + [(t - start, bpm) for t, bpm in tempo_changes if start < t < end]
+    first = max(0, int(np.searchsorted(felt, start + 1e-9)) - 1)  # the last beat at or before the start
+    period = float(np.median(np.diff(felt))) if felt.size > 1 else 0.5
+    beats = felt[first:]
+    beats = beats[beats <= end + 2 * period] - start
+    if beats.size < 2:
+        beats = np.array([beats[0] if beats.size else 0.0, (beats[0] if beats.size else 0.0) + period])
+    return out, changes, beats, (-first) % beats_per_bar, max(end - start, 1.0)
 
 
 # ---------------------------------------------------------------------------

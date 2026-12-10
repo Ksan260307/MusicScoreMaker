@@ -183,6 +183,7 @@ def test_upload_midi_analysis(client, analysed, tmp_path):
     assert analysed["title"] == "pop" and analysed["kind"] == "analysis"
     assert a["key"]["japanese"] == "ハ長調" and a["time_signature"] == "4/4" and a["tempo"] == 100.0
     assert a["measures"] == 8 and len(a["chords"]) == 8
+    assert a["confidence"] == {"tempo": 1.0, "time_signature": 1.0, "key": 1.0}  # a MIDI file says them
     assert [c[1] for c in a["chords"][0]] == ["C"] and [c[1] for c in a["chords"][1]] == ["Am"]
     kinds = {t["name"]: t["kind"] for t in a["tracks"]}
     assert kinds == {"Melody": "melody", "Bass": "bass", "Piano": "harmony", "Drums": "drums"}

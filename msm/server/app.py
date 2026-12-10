@@ -290,6 +290,7 @@ def analysis_view(res) -> dict:
             "key": {"name": res.key.name, "japanese": res.key.japanese_name,
                     "confidence": round(float(res.key_confidence), 3),
                     "candidates": [k for k, _ in res.key_candidates[:4]]},
+            "confidence": res.confidence(),
             "chords": chords, "has_chords": any(c.chord is not None for c in res.chord_chart), "tracks": tracks,
             "separation": (res.separation or {}).get("engine"), "warnings": list(res.warnings),
             **({"review": res.review} if res.review else {})}

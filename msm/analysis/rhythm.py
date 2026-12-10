@@ -30,10 +30,22 @@ class RhythmResult:
     meter_scores: dict = field(default_factory=dict)
     raw_beats: np.ndarray | None = None
     debug: dict = field(default_factory=dict)
+    tempo_change: tuple[float, float] | None = None  # (BPM at the start, at the end) of a steadily moving tempo
+    level_scores: list[tuple[float, float, float]] = field(default_factory=list)  # (bpm, level score, octave score)
 
     @property
     def time_signature(self) -> TimeSignature:
         return self.grid.time_signature
+
+    def alternative_tempo(self, written: float) -> float | None:
+        """The runner-up pulse level as a written tempo (``written`` is the tempo of the chosen level as written):
+        when the tempo was wrong and unsure, it was the right one in 33 of 50 recordings (round 6)."""
+        if len(self.level_scores) < 2 or self.raw_beats is None or self.raw_beats.size < 2:
+            return None
+        pulse = 60.0 / float(np.median(np.diff(self.raw_beats)))
+        chosen = min(self.level_scores, key=lambda lv: abs(np.log(lv[0] / pulse)))
+        other = next(lv for lv in self.level_scores if lv is not chosen)
+        return written * other[0] / chosen[0]
 
     def to_dict(self) -> dict:
         return {"tempo": round(self.tempo, 3), "tempo_confidence": round(self.tempo_confidence, 3),
@@ -42,6 +54,10 @@ class RhythmResult:
                 "tempo_candidates": [{"bpm": round(c.bpm, 2), "score": round(c.score, 3)}
                                      for c in self.tempo_candidates[:5]],
                 "meter_scores": {k: round(v, 3) for k, v in self.meter_scores.items()},
+                **({"tempo_change": {"start": round(self.tempo_change[0], 1), "end": round(self.tempo_change[1], 1)}}
+                   if self.tempo_change else {}),
+                **({"levels": [{"bpm": round(b, 2), "score": round(s, 4), "octave_score": round(o, 4)}
+                               for b, s, o in self.level_scores[:6]]} if self.level_scores else {}),
                 "grid": self.grid.to_dict()}
 
 
@@ -199,14 +215,15 @@ def refine_bpm(env: np.ndarray, sr: int, bpm: float, hop: int = HOP, span: float
     return float(60.0 * fps / periods[int(np.argmax(score))])
 
 
-def tempo_curve(beats: np.ndarray, n_frames: int, sr: int, hop: int = HOP) -> np.ndarray | None:
-    """Per-frame tempo (BPM) of a song that speeds up or slows down, from a loose tracker's beats; None if steady.
+def _tempo_trend_fit(beats: np.ndarray) -> tuple[float, float, np.ndarray] | None:
+    """(slope, intercept, interval mid-points) of the beat period over time if it moves steadily, else None.
 
     A straight line through the running median of the beat intervals: tracker slips (a single long or short
     step) do not move a running median, a gradual tempo change does.
     """
     from scipy.ndimage import median_filter
 
+    beats = np.asarray(beats, dtype=float)
     if beats.size < 16:
         return None
     ibi = np.diff(beats)
@@ -219,6 +236,25 @@ def tempo_curve(beats: np.ndarray, n_frames: int, sr: int, hop: int = HOP) -> np
     resid = med - (icpt + slope * mid)
     if np.std(resid) > 0.5 * abs(last - first):  # no clear trend: wandering, not a tempo change
         return None
+    return float(slope), float(icpt), mid
+
+
+def tempo_trend(beats: np.ndarray) -> tuple[float, float] | None:
+    """(BPM at the start, BPM at the end) of a song that speeds up or slows down (TEMPO_CHANGE_MIN or more);
+    None if the tempo is steady."""
+    fit = _tempo_trend_fit(beats)
+    if fit is None:
+        return None
+    slope, icpt, mid = fit
+    return 60.0 / (icpt + slope * mid[0]), 60.0 / (icpt + slope * mid[-1])
+
+
+def tempo_curve(beats: np.ndarray, n_frames: int, sr: int, hop: int = HOP) -> np.ndarray | None:
+    """Per-frame tempo (BPM) of a song that speeds up or slows down, from a loose tracker's beats; None if steady."""
+    fit = _tempo_trend_fit(beats)
+    if fit is None:
+        return None
+    slope, icpt, mid = fit
     t = np.clip(np.arange(n_frames) * hop / sr, mid[0], mid[-1])
     return 60.0 / (icpt + slope * t)
 
@@ -273,12 +309,24 @@ def final_beats(feats: AudioFeatures, env: np.ndarray, bpm: float, loose: np.nda
 
 
 def regularize_beats(beats: np.ndarray, period: float) -> np.ndarray:
-    """Fill missing beats (gaps of ~2-4 periods) and drop spurious ones (< 0.6 period)."""
+    """Fill missing beats (gaps of ~2-4 periods) and drop spurious ones (< 0.6 period).
+
+    In a song whose tempo moves (tempo_trend) the period is the local one (running median of the intervals):
+    the song's median period would drop the beats at its fast end as spurious and miss gaps at its slow end.
+    """
+    from scipy.ndimage import median_filter
+
     if beats.size < 2:
         return beats
+    local = None
+    if tempo_trend(beats) is not None:
+        local = median_filter(np.diff(beats), size=9, mode="nearest")
+        times = beats[:-1]
     out = [float(beats[0])]
     for t in beats[1:]:
         gap = t - out[-1]
+        if local is not None:
+            period = float(local[min(local.size - 1, max(0, int(np.searchsorted(times, out[-1], side="right")) - 1))])
         if gap < 0.6 * period:
             continue
         k = int(round(gap / period))
@@ -523,7 +571,12 @@ def _near_count(times, beats: np.ndarray, tol: float) -> np.ndarray:
     times = np.asarray(list(times), dtype=float)
     if times.size == 0 or beats.size == 0:
         return out
-    j = np.abs(times[:, None] - beats[None, :]).argmin(axis=1)
+    # the nearest beat by a sorted search (an events x beats distance table is large for a whole song);
+    # on a tie the earlier beat, as argmin would pick
+    k = np.clip(np.searchsorted(beats, times), 1, max(1, beats.size - 1))
+    left = np.clip(k - 1, 0, beats.size - 1)
+    right = np.clip(k, 0, beats.size - 1)
+    j = np.where(np.abs(times - beats[right]) < np.abs(times - beats[left]), right, left)
     near = np.abs(times - beats[j]) < tol
     np.add.at(out, j[near], 1.0)
     return out
@@ -572,6 +625,37 @@ def subdivision_strengths(feats: AudioFeatures, beats: np.ndarray) -> tuple[floa
 # Main entry point
 # ---------------------------------------------------------------------------
 
+def _sigmoid(x: float) -> float:
+    return float(1.0 / (1.0 + np.exp(-x)))
+
+
+def tempo_confidence(levels: list[tuple[float, float, float]], tempo: float) -> float:
+    """Chance that the tempo is right (not its double or half): from how far the chosen pulse level beats the next
+    one and how close the tempo is to the usual ~110 BPM. A logistic fit on GuitarSet, Groove and BabySlakh:
+    held-out AUROC 0.75-0.80, against 0.54-0.92 for the old ratio of the tempo candidates (round 6)."""
+    if not levels:
+        return 0.5
+    margin = levels[0][1] - (levels[1][1] if len(levels) > 1 else 0.0)
+    near = -abs(np.log2(max(tempo, 1e-6) / 110.0))
+    return _sigmoid(1.33 + 0.552 * (margin - 0.253) / 0.185 + 0.806 * (near + 0.286) / 0.216)
+
+
+def meter_confidence(ts: TimeSignature, c2: float, c3: float, c4: float, c6: float) -> float:
+    """How sure the time signature is, in two bands. On GuitarSet, Groove and BabySlakh a 4/4 was right in 600 of
+    609 recordings and anything else in 0 of 30 (those sets have few songs in 3 or 6), so 4/4 gets 0.95 and the
+    rest 0-0.4 by their accent margin. AUROC 0.75-1.00 against 0.28-0.57 for the old margin, which was highest
+    where it was wrong (round 6). Within 4/4 the margin said nothing (grading it by the margin: 0.64-1.00)."""
+    if ts.numerator in (3, 9):
+        margin = c3 - max(c4, c2)
+    elif ts.numerator in (6, 12):
+        margin = c6 / 2
+    else:
+        margin = max(c4, c2) - c3
+    if (ts.numerator, ts.denominator) == (4, 4):
+        return 0.95
+    return 0.4 * float(np.clip(margin / 1.5, 0.0, 1.0))
+
+
 def analyze_rhythm(feats: AudioFeatures, *, prior_center: float = 110.0,
                    time_signature: TimeSignature | None = None, bpm_hint: float | None = None) -> RhythmResult:
     """Estimate tempo, beats, meter and bar lines.
@@ -590,8 +674,11 @@ def analyze_rhythm(feats: AudioFeatures, *, prior_center: float = 110.0,
     if bpm_hint:
         bpm0 = bpm_hint
         beats = final_beats(feats, beat_envelope(feats), bpm0)
+        tempo_conf = 1.0  # the tempo was given
     else:
         bpm0, beats, tempo_debug = select_tempo(feats, cands, prior_center)
+    levels = sorted(((float(k), float(v["score"]), float(v["octave_score"])) for k, v in tempo_debug.items()
+                     if isinstance(v, dict) and "score" in v), key=lambda x: -x[1])
     if beats.size < 4:
         period = 60.0 / bpm0
         beats = np.arange(0, duration, period)
@@ -645,6 +732,10 @@ def analyze_rhythm(feats: AudioFeatures, *, prior_center: float = 110.0,
             meter_conf = float(np.clip((max(c4, c2) - c3) / 1.5, 0, 1))
     # the meter comes from the accent periodicity above; the bar-line phase from its own cues
     phase = downbeat_phase(feats, beats, m, feat)
+    if not bpm_hint:
+        tempo_conf = tempo_confidence(levels, tempo)
+    if time_signature is None:
+        meter_conf = meter_confidence(ts, c2, c3, c4, c6)
 
     completed = complete_beats(beats, duration)
     head = int(np.searchsorted(completed, beats[0] - 1e-9))
@@ -653,4 +744,6 @@ def analyze_rhythm(feats: AudioFeatures, *, prior_center: float = 110.0,
     result = RhythmResult(grid, tempo, tempo_conf, meter_conf, "ternary" if ternary else "binary",
                           cands, meter_scores, raw_beats)
     result.debug = tempo_debug
+    result.level_scores = levels
+    result.tempo_change = tempo_trend(raw_beats)
     return result

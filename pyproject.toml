@@ -34,7 +34,7 @@ include = ["msm*"]
 
 [tool.setuptools.package-data]
 "msm.analysis" = ["models/*.json"]  # learned drum classifier (see bench/train_drum_model.py)
-"msm.server" = ["static/*"]  # web UI (index.html, app.js, style.css)
+"msm.server" = ["static/*"]  # web UI (index.html, app.js, player.js, style.css)
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

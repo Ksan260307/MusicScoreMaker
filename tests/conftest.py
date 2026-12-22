@@ -23,6 +23,16 @@ from msm.synth import Song, SongSpec, build_song
 _SONG_CACHE: dict[str, Song] = {}
 
 
+@pytest.fixture(autouse=True)
+def _no_real_claude(monkeypatch):
+    """Tests never reach Claude (a request uses the user's Claude plan or API account): the Claude backend
+    is off unless a test opts in with a fake generator, or MSM_CLAUDE_LIVE=1 is set for the live tests."""
+    import os
+
+    if os.environ.get("MSM_CLAUDE_LIVE") != "1":
+        monkeypatch.setenv("MSM_CLAUDE_BACKEND", "off")
+
+
 @pytest.fixture(scope="session")
 def make_song():
     """make_song(**SongSpec kwargs) -> Song (cached per session; do not mutate the result)."""

@@ -58,7 +58,7 @@ def _instrument_table() -> str:
             rng = f"{note_name(lo)}〜{note_name(hi)}"
             if inst.tunings:
                 rng += f"（{inst.tunings[0].label()}）"
-        rows.append(f"| {inst.id} | {inst.name} | {rng} | {', '.join(inst.notations)} | {inst.max_polyphony} |")
+        rows.append(f"| {inst.id} | {inst.name} | {rng} | {', '.join(inst.arrangement_notations)} | {inst.max_polyphony} |")
     return "\n".join(rows)
 
 
@@ -66,18 +66,8 @@ def _difficulty_table() -> str:
     return "\n".join(f"- 難易度 {k}（{lab}）: {text}" for k, (lab, text) in DIFFICULTY_GUIDE.items())
 
 
-SYSTEM_PROMPT = f"""\
-あなたは経験豊富な編曲家です。音源の自動解析結果をもとに、依頼に沿った編曲を楽譜データとして書きます。
-出力は JSON スキーマに従ったデータだけで、ソフトウェアがそれを五線譜・TAB 譜・ドラム譜・コード譜（MusicXML）に変換します。
-
-# 入力について
-- 解析結果は自動採譜です。音程の誤検出、余計な音、リズムのずれ、コードの誤りを含むことがあります。
-  音楽的に判断して直してください（例: 調に合わない孤立した音、不自然に細かいリズム）。
-- 依頼に別の指示がない限り、原曲のメロディがわかる編曲にし、調・拍子・テンポ・小節構成は原曲を基本にします。
-- 解析結果にない情報（歌詞、曲の背景）は推測で補わないでください。
-
-# 出力の各項目
-- title: 編曲の名前（日本語）。summary: 編曲の要点（日本語で 2〜4 文。どの楽器が何を担当するか、工夫した点）。
+# shared by the arrangement and the composition prompts: output fields from key on
+FIELDS_GUIDE = f"""\
 - key: 編曲の調（C, Am, F#m, Bb など）。移調する場合は移調後の調。
 - time_signature: 拍子（{", ".join(TIME_SIGNATURES)} のいずれか）。tempo: 四分音符／分。
 - measures: 小節数。すべてのパートの bars はこの範囲（1〜measures）に書きます。
@@ -92,7 +82,10 @@ SYSTEM_PROMPT = f"""\
   - bars: {{"bars": 小節番号, "notes": 小節テキスト, "lower": 左手}} の配列。
     bars は "5"、"1-4"、"1-4,9-12" のように書け、同じ内容を繰り返す小節をまとめられます。後に書いた項目が同じ小節の前の内容を置き換えます。
     lower はピアノの大譜表（notation: grand）でだけ使い、左手（ヘ音記号の段）を書きます。右手は notes。ほかのパートでは空文字列。
+"""
 
+# the bar text format
+BAR_TEXT_GUIDE = f"""\
 # 小節テキストの記法
 位置と長さは「四分音符いくつ分か」で、小節の頭が 0 です。0, 1, 1.5, 0.25（16 分音符）, 1/3（3 連符）, 4/3, 1+1/3 などと書けます。
 最短の音価は 16 分音符（0.25）か 8 分 3 連符（1/3）です。
@@ -103,22 +96,49 @@ SYSTEM_PROMPT = f"""\
 - ドラム: 「開始:楽器」。同時の打撃は + でつなぎます。楽器名: {", ".join(DRUM_GM_NOTES)}。
   例（8 ビート）: "0:kick+hihat 0.5:hihat 1:snare+hihat 1.5:hihat 2:kick+hihat 2.5:kick+hihat 3:snare+hihat 3.5:hihat"
 - 6/8 拍子では 1 小節が四分音符 3 個分です（8 分音符 = 0.5）。
+"""
 
+# instruments, their ranges and notations
+INSTRUMENT_GUIDE = f"""\
 # 楽器（instrument の id と実音の音域）
 {_instrument_table()}
 - 音はすべて実音（コンサートピッチ）で書きます。移調楽器（クラリネット、サックス、トランペット）の記譜上の移調や、
   ギター・ベースの 1 オクターブ上の記譜、TAB 譜の運指は自動で付きます。音域を必ず守ってください。
 - 同時発音数を超える和音は書かないでください（フルートやサックスは単音）。ピアノの片手は 5 音まで。
+"""
 
+# the difficulty levels
+DIFFICULTY_SECTION = f"""\
 # 難易度
 依頼された難易度で、その楽器を弾く人がそのまま演奏できる楽譜にします。
 {_difficulty_table()}
+"""
 
-# 書き方
+# how to write the bars (shared)
+WRITING_RULES = f"""\
 - 全パートとも 1〜measures の全小節を書きます（休みの小節は書かなくてかまいません）。
 - 繰り返しのパターンは範囲でまとめると短く確実に書けます（例: ドラムの基本パターンを "1-16" で書き、フィルの小節だけ後で上書き）。
 - 読みやすい楽譜にします: 拍をまたぐ不自然な音価や細かすぎるリズムを避け、メロディとコードが合うようにします。
-- 依頼された楽器がこの一覧にない場合は最も近い楽器を使い、summary でそのことに触れます。
+"""
+
+SYSTEM_PROMPT = f"""\
+あなたは経験豊富な編曲家です。音源の自動解析結果をもとに、依頼に沿った編曲を楽譜データとして書きます。
+出力は JSON スキーマに従ったデータだけで、ソフトウェアがそれを五線譜・TAB 譜・ドラム譜・コード譜（MusicXML）に変換します。
+
+# 入力について
+- 解析結果は自動採譜です。音程の誤検出、余計な音、リズムのずれ、コードの誤りを含むことがあります。
+  音楽的に判断して直してください（例: 調に合わない孤立した音、不自然に細かいリズム）。
+- 依頼に別の指示がない限り、原曲のメロディがわかる編曲にし、調・拍子・テンポ・小節構成は原曲を基本にします。
+- 解析結果にない情報（歌詞、曲の背景）は推測で補わないでください。
+
+# 出力の各項目
+- title: 編曲の名前（日本語）。summary: 編曲の要点（日本語で 2〜4 文。どの楽器が何を担当するか、工夫した点）。
+{FIELDS_GUIDE}
+{BAR_TEXT_GUIDE}
+{INSTRUMENT_GUIDE}
+{DIFFICULTY_SECTION}
+# 書き方
+{WRITING_RULES}- 依頼された楽器がこの一覧にない場合は最も近い楽器を使い、summary でそのことに触れます。
 """
 
 

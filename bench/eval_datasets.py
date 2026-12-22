@@ -8,12 +8,17 @@ Datasets (fetched by ``bench/fetch_datasets.py`` into ``data/datasets``):
   with the MIDI of every stem; three 60 s excerpts per song.
 * Groove MIDI Dataset (CC BY 4.0) — drum performances (audio + MIDI),
   trimmed to 60 s by the fetcher.
+* MAESTRO v3.0.0 (CC BY-NC-SA 4.0) — piano performances recorded on a Disklavier: the first 60 s of the
+  audio with the aligned MIDI (notes only).
+* "YouTube-like" copies (``bench/make_ytlike.py``, ``ytlike``): items of the datasets above encoded with Opus
+  plus one typical defect each; they keep the source item's id, dataset and ground truth.
 
 Every item's ground truth is expressed relative to the start of its excerpt.
 """
 
 from __future__ import annotations
 
+import dataclasses
 import json
 import re
 from dataclasses import dataclass, field
@@ -292,6 +297,75 @@ def load_groove_gt(item: Item) -> GroundTruth:
     return GroundTruth(drums=hits, beats=beats, downbeats=downbeats, tempo=60.0 / beat_len, time_signature=str(ts))
 
 
+# ----------------------------------------------------------------------------- MAESTRO
+MAESTRO = DATA / "maestro"
+
+
+def maestro_items(limit: int | None = None) -> list[Item]:
+    items = []
+    for d in sorted(MAESTRO.iterdir()) if MAESTRO.exists() else []:
+        if not (d / "audio.flac").exists() or not (d / "notes.mid").exists():
+            continue
+        info = json.loads((d / "info.json").read_text(encoding="utf-8"))
+        items.append(Item(id=f"ma/{d.name}", dataset="maestro", audio=d / "audio.flac",
+                          duration=min(EXCERPT, float(info.get("excerpt_s") or EXCERPT)), category="piano",
+                          meta={"dir": str(d), "composer": info.get("canonical_composer"),
+                                "year": info.get("year")}))
+    return _spread(items, limit)
+
+
+def load_maestro_gt(item: Item) -> GroundTruth:
+    from msm.audio.midi_io import load_midi
+
+    mid = load_midi(Path(item.meta["dir"]) / "notes.mid")
+    notes = [n for t in mid.tracks if not t.is_drum for n in t.notes]
+    seg = sorted(_clip_notes(notes, 0.0, item.duration or EXCERPT), key=lambda n: (n.start, n.pitch))
+    return GroundTruth(notes=seg)
+
+
+# ----------------------------------------------------------------------------- YouTube-like copies
+YTLIKE = ROOT / "data" / "eval" / "ytlike"
+
+
+def safe_id(item_id: str) -> str:
+    return item_id.replace("/", "__").replace("@", "_at_")
+
+
+def ytlike_items(limit: int | None = None) -> list[Item]:
+    manifest = YTLIKE / "manifest.json"
+    if not manifest.exists():
+        return []
+    entries = json.loads(manifest.read_text(encoding="utf-8"))
+    sources = {it.id: it for it in all_items(sorted({e["dataset"] for e in entries}))}
+    items = []
+    for e in entries:
+        src = sources.get(e["source"])
+        if src is None or not (YTLIKE / e["file"]).exists():
+            continue
+        items.append(Item(id=src.id, dataset=src.dataset, audio=YTLIKE / e["file"], duration=e["duration"],
+                          category=e["recipe"],
+                          meta={**src.meta, "ytlike": e, "separation": e["separation"],
+                                "source_offset": src.offset, "source_duration": src.duration}))
+    return _spread(items, limit)
+
+
+def _shift_gt(gt: GroundTruth, dt: float) -> GroundTruth:
+    if not dt:
+        return gt
+
+    def notes(ns):
+        return None if ns is None else [NoteEvent(n.start + dt, n.end + dt, n.pitch, n.velocity) for n in ns]
+
+    return dataclasses.replace(
+        gt, notes=notes(gt.notes), bass=notes(gt.bass),
+        drums=None if gt.drums is None else [DrumHit(h.time + dt, h.instrument, h.velocity) for h in gt.drums],
+        beats=None if gt.beats is None else gt.beats + dt,
+        downbeats=None if gt.downbeats is None else gt.downbeats + dt,
+        chords=None if gt.chords is None else [ChordSegment(c.start + dt, c.end + dt, c.chord, c.confidence)
+                                               for c in gt.chords],
+        stems=None if gt.stems is None else [(c, notes(ns)) for c, ns in gt.stems])
+
+
 # ----------------------------------------------------------------------------- registry
 def _spread(items: list[Item], limit: int | None) -> list[Item]:
     """Evenly spaced subset (keeps the variety of styles / players)."""
@@ -302,7 +376,8 @@ def _spread(items: list[Item], limit: int | None) -> list[Item]:
 
 
 LOADERS = {"guitarset": (guitarset_items, load_guitarset_gt), "babyslakh": (babyslakh_items, load_babyslakh_gt),
-           "groove": (groove_items, load_groove_gt)}
+           "groove": (groove_items, load_groove_gt), "maestro": (maestro_items, load_maestro_gt),
+           "ytlike": (ytlike_items, None)}
 
 
 def all_items(datasets: list[str], limit: int | None = None) -> list[Item]:
@@ -313,7 +388,13 @@ def all_items(datasets: list[str], limit: int | None = None) -> list[Item]:
 
 
 def load_gt(item: Item) -> GroundTruth:
-    item.gt = LOADERS[item.dataset][1](item)
+    yt = item.meta.get("ytlike")
+    if yt:  # the source item's ground truth, moved by the silence put before the music
+        src = dataclasses.replace(item, offset=item.meta["source_offset"], duration=item.meta["source_duration"])
+        item.gt = _shift_gt(LOADERS[item.dataset][1](src), float(yt["intro"]))
+        item.meta.update({k: v for k, v in src.meta.items() if k == "instruments"})
+    else:
+        item.gt = LOADERS[item.dataset][1](item)
     return item.gt
 
 

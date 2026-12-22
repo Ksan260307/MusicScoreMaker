@@ -4,6 +4,8 @@ Every part is rendered from its source track (or from the chord progression for
 chord charts): transposed, simplified for its difficulty level, folded into
 the instrument's range, fingered for TAB and split into voices/staves for its
 notation (single staff, grand staff, TAB, staff + TAB, drum staff, chord chart).
+Solo guitar parts combine a melody, a bass line and chord tones on one guitar
+(see :mod:`msm.score.solo`).
 """
 
 from __future__ import annotations
@@ -17,9 +19,10 @@ from ..model import QChord, QDrumHit, QNote
 from ..theory import Chord, Key
 from .difficulty import (chord_root_line, harmony_rhythm, simplify_chart, simplify_drums, simplify_harmony,
                          simplify_line)
-from .fretboard import Fretboard, assign_frets, best_shape, shape_fingering, suggest_capo
-from .model import ChordShape, Event, Score, ScorePart, Staff, Voice
+from .fretboard import Fretboard, FingeringParams, assign_frets, best_shape, shape_fingering, suggest_capo
+from .model import ChordShape, Event, Score, ScorePart, ScoreSection, Staff, Voice
 from .notation import MeterContext
+from .solo import arrange_solo
 
 GRAND_SPLIT = 60  # notes from middle C upwards go to the right hand
 HANDS = ("snare", "hihat", "hihat_open", "crash", "ride", "tom_low", "tom_mid", "tom_high")
@@ -103,11 +106,24 @@ def build_score(result, parts: list[PartConfig] | None = None, options: ScoreOpt
     score = Score(title=opts.title or _default_title(result), composer=opts.composer, key=ctx.key,
                   time_signature=grid.time_signature, tempo=grid.quarter_tempo, ticks_per_bar=bar,
                   measure_count=measures, parts=score_parts, swing=swing, chords=chart,
-                  source=dict(result.source), arranger=opts.arranger)
+                  source=dict(result.source), arranger=opts.arranger,
+                  sections=_sections(getattr(result, "sections", None) or [], total))
     for p in score_parts:
         score.warnings.extend(f"{p.name}: {w}" for w in p.warnings)
     score.validate()
     return score
+
+
+def _sections(raw: list[dict], total: int) -> list[ScoreSection]:
+    out: dict[int, ScoreSection] = {}
+    for s in raw:
+        try:
+            tick = int(s.get("tick", 0))
+        except (TypeError, ValueError):
+            continue
+        if 0 <= tick < total:
+            out[tick] = ScoreSection(tick, str(s.get("name") or "")[:40], str(s.get("dynamic") or ""))
+    return [out[t] for t in sorted(out)]
 
 
 def _default_title(result) -> str:
@@ -136,12 +152,20 @@ def _build_part(cfg: PartConfig, result, ctx: _Ctx, index: int) -> ScorePart:
     elif cfg.notation == "percussion":
         track = result.track(cfg.source)
         _drum_part(sp, track.q_drum_hits, ctx, note_level)
+    elif cfg.notation == "solo":
+        track = result.track(cfg.source)
+        lower = result.track(cfg.lower_source) if cfg.lower_source else None
+        _solo_part(sp, track, lower, ctx, level, note_level)
+        if track.kind == "melody":
+            ctx.melody_ids.add(sp.id)
     else:
         track = result.track(cfg.source)
         lower = result.track(cfg.lower_source) if cfg.lower_source else None
         _pitched_part(sp, track, ctx, level, note_level, lower)
         if track.kind == "melody":
             ctx.melody_ids.add(sp.id)
+        if track.lyrics and cfg.notation != "tab":
+            sp.lyrics = {t: s for t, s in track.lyrics.items() if 0 <= t < ctx.total_ticks}
     if sp.capo:
         sp.directions.append((0, f"Capo {sp.capo}"))
     sp.stats["difficulty"] = level
@@ -281,6 +305,30 @@ def _pitched_part(sp: ScorePart, track, ctx: _Ctx, level: int, note_level: int |
     else:  # staff
         sp.staves = [Staff(_clef_of(inst))]
         sp.voices = [Voice(1, 1, [Event(e.tick, e.dur, e.pitches, e.velocity) for e in events])]
+
+
+def _solo_part(sp: ScorePart, track, lower, ctx: _Ctx, level: int, note_level: int) -> None:
+    """Solo guitar: melody (voice 1) over bass and chord tones (voice 2), with one TAB voice."""
+    cfg, inst = sp.config, sp.instrument
+    shift = ctx.opts.transpose + cfg.transpose
+    board = Fretboard(sp.tuning, sp.capo, inst.frets)
+    melody = _shift_notes(track.q_notes, shift, ctx.total_ticks)
+    bass = _shift_notes(lower.q_notes, shift, ctx.total_ticks) if lower is not None else None
+    arr = arrange_solo(melody, bass, sp.chords, ctx.meter, note_level, board, octave=cfg.octave_shift,
+                       params=FingeringParams.for_difficulty(level))
+    if arr.dropped:
+        sp.warnings.append(f"演奏できない音を {arr.dropped} 個省略しました")
+    if arr.bass_source == "none":
+        sp.warnings.append("コード進行もベースのパートもないため、メロディだけのソロギター譜です")
+    sp.stats.update(notes=sum(len(e.pitches) for e in arr.melody + arr.accompaniment),
+                    max_fret=max((f for e in arr.tab for _, f in (e.frets or ())), default=0),
+                    melody_shift=arr.melody_shift, released=arr.released, bass=arr.bass_source)
+    sp.staves = [Staff(_clef_of(inst)), Staff("tab", len(sp.tuning.strings))]
+    if arr.accompaniment:
+        sp.voices = [Voice(1, 1, arr.melody, stem="up"), Voice(2, 1, arr.accompaniment, stem="down")]
+    else:
+        sp.voices = [Voice(1, 1, arr.melody)]
+    sp.voices.append(Voice(5, 2, arr.tab))
 
 
 def _clef_of(inst: Instrument) -> str:

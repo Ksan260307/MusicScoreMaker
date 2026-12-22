@@ -81,6 +81,11 @@ def test_index_page_with_preview(client):
     assert 'lang="ja"' in r.text
     # assets carry a content hash so an updated UI is never served from a stale cache
     assert re.search(r'src="/static/app\.js\?v=[0-9a-f]{12}"', r.text)
+    # the MIDI player is loaded before the app that uses it
+    player = re.search(r'src="/static/player\.js\?v=[0-9a-f]{12}"', r.text)
+    assert player and player.start() < r.text.index('src="/static/app.js')
+    editor = re.search(r'src="/static/editor\.js\?v=[0-9a-f]{12}"', r.text)  # the score editor, too
+    assert editor and editor.start() < r.text.index('src="/static/app.js')
     assert re.search(r'href="/static/style\.css\?v=[0-9a-f]{12}"', r.text)
     assert "opensheetmusicdisplay@3.0.0" in r.text and 'integrity="sha256-' in r.text
     csp = r.headers["content-security-policy"]
@@ -108,10 +113,26 @@ def test_index_page_without_youtube(tmp_path):
 
 
 def test_static_assets(client):
-    for name in ("app.js", "style.css", "index.html"):
+    for name in ("app.js", "style.css", "index.html", "player.js", "editor.js"):
         assert client.get(f"/static/{name}").status_code == 200
+    assert "javascript" in client.get("/static/player.js").headers["content-type"]
+    assert "javascript" in client.get("/static/editor.js").headers["content-type"]
     assert client.get("/static/../app.py").status_code == 404
     assert client.get("/docs").status_code == 404 and client.get("/openapi.json").status_code == 404
+
+
+def test_print_view(client):
+    """Printing lays the score out on paper pages in #print-area, the only thing a printout shows."""
+    html = client.get("/").text
+    assert 'id="btn-print"' in html and 'id="print-area"' in html
+    body = html[html.index("<body"):]
+    assert body.index('id="print-area"') < body.index('<dialog id="dialog"')  # a direct child of <body>
+    app = client.get("/static/app.js").text
+    for fn in ("function printScore", "function layoutPrint", "function endPrint", "pageFormat: paper.value"):
+        assert fn in app
+    assert '"afterprint"' in app
+    css = client.get("/static/style.css").text
+    assert "@media print" in css and "body.printing-score > *:not(#print-area)" in css
 
 
 def test_state_changes_require_client_header(client, analysed):
@@ -162,6 +183,7 @@ def test_upload_midi_analysis(client, analysed, tmp_path):
     assert analysed["title"] == "pop" and analysed["kind"] == "analysis"
     assert a["key"]["japanese"] == "ハ長調" and a["time_signature"] == "4/4" and a["tempo"] == 100.0
     assert a["measures"] == 8 and len(a["chords"]) == 8
+    assert a["confidence"] == {"tempo": 1.0, "time_signature": 1.0, "key": 1.0}  # a MIDI file says them
     assert [c[1] for c in a["chords"][0]] == ["C"] and [c[1] for c in a["chords"][1]] == ["Am"]
     kinds = {t["name"]: t["kind"] for t in a["tracks"]}
     assert kinds == {"Melody": "melody", "Bass": "bass", "Piano": "harmony", "Drums": "drums"}
@@ -481,6 +503,26 @@ def test_build_score_errors(client, analysed, part, needle):
     assert r.status_code == 400 and needle in r.json()["detail"], r.json()
 
 
+def test_build_solo_guitar_score(client, analysed):
+    solo = [p for p in analysed["parts"] if p["notation"] == "solo"]
+    assert len(solo) == 1 and not solo[0]["enabled"] and solo[0]["instrument"] == "guitar"
+    assert solo[0]["notation_label"].startswith("ソロギター")
+    part = {**solo[0], "enabled": True}
+    r = build(client, analysed, parts=[part], difficulty=3)
+    assert r.status_code == 200, r.text
+    s = r.json()
+    assert [(p["notation"], p["difficulty"]) for p in s["parts"]] == [("solo", 3)]
+    assert "<staves>2</staves>" in s["musicxml"] and "<stem>down</stem>" in s["musicxml"]
+    assert client.get(s["downloads"]["mid"]).content[:4] == b"MThd"
+    for lower in (None, ""):  # chord roots instead of a bass track
+        r = build(client, analysed, parts=[{**part, "lower_source": lower or None}])
+        assert r.status_code == 200, r.text
+    r = build(client, analysed, parts=[{**part, "lower_source": "Nope"}])
+    assert r.status_code == 400 and "Nope" in r.json()["detail"]
+    r = build(client, analysed, parts=[{**part, "notation": "staff_tab"}])
+    assert r.status_code == 400 and "lower_source" in r.json()["detail"]
+
+
 def test_build_score_validation(client, analysed):
     assert build(client, analysed, parts=[{"source": "Melody"}]).status_code == 422
     assert build(client, analysed, title="x" * 201).status_code == 422
@@ -494,6 +536,66 @@ def test_score_download_errors(client, analysed):
     assert client.get(f"{base}/{sid}/pdf").status_code == 404
     assert client.get(f"{base}/nope/musicxml").status_code == 404
     assert client.get(f"{base}/{sid}/musicxml").status_code == 200
+
+
+# ----------------------------------------------------------------------------- score edits
+def edit(c, job, sid, ops, headers=H):
+    return c.post(f"/api/jobs/{job['id']}/scores/{sid}/edit", json={"ops": ops}, headers=headers)
+
+
+def test_edit_score(client, analysed):
+    s = build(client, analysed).json()
+    assert s["base"] == s["id"] and s["edits"] == 0
+    model = s["editor"]
+    assert model["ticks_per_bar"] == 48 and model["measure_count"] == 8 and model["parts"]
+    part = next(p for p in model["parts"] if p["voices"] and not p["percussion"] and p["voices"][0]["events"])
+    tick, _, pitches = part["voices"][0]["events"][0][:3]
+    ops = [{"op": "update_note", "part": part["id"], "tick": tick, "pitch": pitches[0], "to_pitch": pitches[0] + 1},
+           {"op": "set_meta", "title": "編集した曲", "tempo": 90}]
+    r = edit(client, analysed, s["id"], ops)
+    assert r.status_code == 200, r.text
+    e = r.json()
+    assert e["base"] == s["id"] and e["id"] != s["id"] and e["edits"] == 2
+    assert e["title"] == "編集した曲" and e["tempo"] == 90 and "<work-title>編集した曲</work-title>" in e["musicxml"]
+    got = next(p for p in e["editor"]["parts"] if p["id"] == part["id"])["voices"][0]["events"][0]
+    assert got[2][0] == pitches[0] + 1
+    js = client.get(e["downloads"]["json"]).json()
+    assert js["edits"] == ops and js["title"] == "編集した曲"
+    assert client.get(e["downloads"]["mid"]).content[:4] == b"MThd"
+    # one more edit replaces the edited version; undo = a shorter list; the built score is unchanged
+    e2 = edit(client, analysed, s["id"], ops + [{"op": "set_meta", "title": "三つ目"}]).json()
+    assert e2["edits"] == 3 and e2["title"] == "三つ目"
+    assert client.get(e["downloads"]["json"]).status_code == 404  # the previous edited version is gone
+    e3 = edit(client, analysed, s["id"], ops[:1]).json()
+    assert e3["edits"] == 1 and e3["title"] == s["title"]
+    e0 = edit(client, analysed, s["id"], []).json()
+    assert e0["id"] == s["id"] and e0["edits"] == 0
+    assert client.get(s["downloads"]["json"]).json().get("edits") is None
+
+
+def test_edit_errors(client, analysed):
+    s = build(client, analysed).json()
+    r = edit(client, analysed, s["id"], [{"op": "set_meta", "title": "x"}, {"op": "set_chord", "tick": 0, "symbol": "Hm"}])
+    assert r.status_code == 400 and r.json()["detail"].startswith("2 番目の編集") and "Hm" in r.json()["detail"]
+    assert edit(client, analysed, "nope", []).status_code == 404
+    e = edit(client, analysed, s["id"], [{"op": "set_meta", "title": "x"}]).json()
+    assert edit(client, analysed, e["id"], []).status_code == 404  # edits always start from the built score
+    assert edit(client, analysed, s["id"], [{"op": "set_meta"}] * 5001).status_code == 422
+    assert edit(client, analysed, s["id"], [], headers={}).status_code == 403  # state-changing: needs the header
+
+
+def test_edited_versions_are_replaced(tmp_path):
+    jobs = JobManager(tmp_path, inline=True, max_scores=4)
+    job = jobs.new_job("analysis", "x")
+    base = jobs.store_score(job, object())
+    first = jobs.store_score(job, object(), base=base)
+    (job.dir / f"score-{first}.mid").write_bytes(b"x")
+    second = jobs.store_score(job, object(), base=base)
+    assert list(job.scores) == [base, second] and job.edited == {base: second}
+    assert second.startswith(base + "-") and not (job.dir / f"score-{first}.mid").exists()
+    for _ in range(4):
+        jobs.store_score(job, object())
+    assert base not in job.scores and job.edited == {}
 
 
 def test_old_scores_are_dropped(tmp_path):

@@ -45,8 +45,26 @@ DRUM_DISPLAY = {
 DRUM_NAMES = {"kick": "Bass Drum", "snare": "Snare", "hihat": "Hi-Hat Closed", "hihat_open": "Hi-Hat Open",
               "crash": "Crash Cymbal", "ride": "Ride Cymbal", "tom_high": "High Tom", "tom_mid": "Mid Tom",
               "tom_low": "Floor Tom"}
+DYNAMIC_MARKS = {"pp": 42, "p": 54, "mp": 66, "mf": 80, "f": 96, "ff": 110}  # dynamic -> MIDI velocity
 _DIATONIC = {0: 0, 1: 1, 2: 1, 3: 2, 4: 2, 5: 3, 6: 3, 7: 4, 8: 5, 9: 5, 10: 6, 11: 6}
 _ACC = {-2: "flat-flat", -1: "flat", 0: "natural", 1: "sharp", 2: "double-sharp"}
+
+
+def syllabify(lyrics: dict[int, str]) -> dict[int, tuple[str, str]]:
+    """tick -> (syllabic, text). A syllable ending in '-' continues the word into the next one ("hel-", "lo")."""
+    out: dict[int, tuple[str, str]] = {}
+    joined = False  # the previous syllable ended with '-'
+    for tick in sorted(lyrics):
+        raw = str(lyrics[tick])
+        cont = raw.endswith("-") and len(raw) > 1
+        text = raw.rstrip("-") if cont else raw
+        if joined:
+            syllabic = "middle" if cont else "end"
+        else:
+            syllabic = "begin" if cont else "single"
+        joined = cont
+        out[tick] = (syllabic, text)
+    return out
 
 
 def _sub(parent: ET.Element, tag: str, _text=None, **attrs) -> ET.Element:
@@ -89,6 +107,7 @@ class _PartWriter:
         self.shown = sorted(part.chords, key=lambda c: c.tick)
         self.drums_used = sorted({d for v in part.voices for e in v.events for d in e.drums},
                                  key=lambda d: DRUM_GM_NOTES[d])
+        self.lyrics = syllabify(part.lyrics)
 
     # ------------------------------------------------------------------ part list
     def score_part(self, part_list: ET.Element) -> None:
@@ -124,11 +143,29 @@ class _PartWriter:
         for c in self.shown:
             if c.tick < n_measures * self.meter.bar:
                 shown_by_measure.setdefault(c.tick // self.meter.bar, []).append(c)
+        bar = self.meter.bar
+        texts: dict[int, list[tuple[int, str]]] = {}
+        for tick, text in self.part.directions:
+            if 0 <= tick < n_measures * bar:
+                texts.setdefault(tick // bar, []).append((tick % bar, text))
+        sections: dict[int, list] = {}
+        for s in self.score.sections:
+            if 0 <= s.tick < n_measures * bar:
+                sections.setdefault(s.tick // bar, []).append(s)
+        dynamic = ""
         for m in range(n_measures):
             meas = _sub(part_el, "measure", number=m + 1)
             if m == 0:
                 self._attributes(meas)
-                self._directions(meas, first)
+                self._tempo(meas, first, texts.setdefault(0, []))
+            for s in sections.get(m, []):
+                if first and s.name:
+                    self._direction(meas, s.tick % bar, rehearsal=s.name)
+                if s.dynamic in DYNAMIC_MARKS and s.dynamic != dynamic and self.part.notation != "chords":
+                    dynamic = s.dynamic
+                    self._direction(meas, s.tick % bar, dynamic=s.dynamic)
+            for offset, text in texts.get(m, []):
+                self._direction(meas, offset, words=text)
             states = {s: AccidentalState(self.written_key) for s in range(1, len(self.part.staves) + 1)}
             written_voice = False
             for v, layout in layouts:
@@ -195,8 +232,25 @@ class _PartWriter:
         if p.capo:
             _sub(sd, "capo", p.capo)
 
-    def _directions(self, meas: ET.Element, first: bool) -> None:
-        texts = list(self.part.directions)
+    def _direction(self, meas: ET.Element, offset: int, *, words: str = "", rehearsal: str = "",
+                   dynamic: str = "") -> None:
+        """A text, rehearsal mark or dynamic at ``offset`` ticks into the measure (on the first staff)."""
+        d = _sub(meas, "direction", placement="below" if dynamic else "above")
+        dt = _sub(d, "direction-type")
+        if rehearsal:
+            _sub(dt, "rehearsal", rehearsal, enclosure="rectangle")
+        elif dynamic:
+            _sub(_sub(dt, "dynamics"), dynamic)
+        else:
+            _sub(dt, "words", words)
+        if offset:
+            _sub(d, "offset", offset)
+        if len(self.part.staves) > 1:
+            _sub(d, "staff", 1)
+        if dynamic:
+            _sub(d, "sound", dynamics=round(DYNAMIC_MARKS[dynamic] / 90 * 100, 2))
+
+    def _tempo(self, meas: ET.Element, first: bool, texts: list[tuple[int, str]]) -> None:
         if first:
             ts = self.score.time_signature
             d = _sub(meas, "direction", placement="above")
@@ -211,10 +265,6 @@ class _PartWriter:
             _sub(d, "sound", tempo=round(self.score.tempo, 2))
             if self.score.swing:
                 texts.append((0, "Swing"))
-        for tick, text in texts:
-            d = _sub(meas, "direction", placement="above")
-            dt = _sub(d, "direction-type")
-            _sub(dt, "words", text)
 
     # ------------------------------------------------------------------ notes
     def _voice(self, meas: ET.Element, voice, pieces: list[Piece], state: AccidentalState,
@@ -299,6 +349,12 @@ class _PartWriter:
                 self._beams(n, piece)
             fret = ev.frets[i] if (tab and ev.frets is not None and i < len(ev.frets)) else None
             self._notations(n, piece, fret, first=i == 0)
+            if i == 0 and not tab and voice.staff == 1 and not piece.tie_stop and piece.start == ev.tick \
+                    and ev.tick in self.lyrics:
+                syllabic, text = self.lyrics[ev.tick]
+                ly = _sub(n, "lyric", number=1)
+                _sub(ly, "syllabic", syllabic)
+                _sub(ly, "text", text)
 
     def _value(self, n: ET.Element, piece: Piece) -> None:
         if piece.type:

@@ -11,6 +11,7 @@
 <link rel="icon" href="data:,">
 <link rel="stylesheet" href="assets/site.css">
 <!--OSMD-->
+<script src="assets/player.js" defer></script>
 <script src="assets/site.js" defer></script>
 </head>
 <body>
@@ -29,7 +30,7 @@
     <p class="kicker">v{{VERSION}}・オープンソース</p>
     <h1>音源から、弾ける楽譜を。</h1>
     <p class="lead">音声・動画・MIDI・URL、YouTube などで再生中の音を解析して、テンポ・拍子・調・コード進行と各パートの音符を取り出し、
-      五線譜・ギター/ベース/ウクレレの TAB 譜・ピアノ譜・ドラム譜・コード譜を作ります。
+      五線譜・ギター/ベース/ウクレレの TAB 譜・ソロギター譜・ピアノ譜・ドラム譜・コード譜を作ります。
       難易度は 1〜5 で調整でき、Claude（AI）に好きなスタイルでアレンジしてもらうこともできます。</p>
     <div class="cta">
       <a class="button primary" href="#demo">デモの楽譜を見る</a>
@@ -43,14 +44,16 @@
       <article class="feature"><h3>解析</h3>
         <p>音源分離（Demucs または内蔵の簡易分離）、テンポ・拍子・調・コードの判定、メロディ・ベース・伴奏・ドラムの採譜。</p></article>
       <article class="feature"><h3>楽譜</h3>
-        <p>五線譜・TAB 譜・大譜表・ドラム譜・コード譜（ダイアグラム付き）。運指・カポ・変則チューニング・移調楽器にも対応。</p></article>
+        <p>五線譜・TAB 譜・大譜表・ドラム譜・コード譜（ダイアグラム付き）。メロディとベース・コードを 1 本のアコースティックギターにまとめる
+          ソロギター譜も。運指・カポ・変則チューニング・移調楽器にも対応。</p></article>
       <article class="feature"><h3>難易度 1〜5</h3>
         <p>5 は演奏どおり、3 は 8 分音符まで、1 は 2 分音符とルート音。弾ける人に合わせて同じ曲を書き分けます。</p></article>
       <article class="feature"><h3>Claude でアレンジ</h3>
         <p>「しっとりしたピアノソロに」「ボサノバ風のバンド編成に」などの指示から編曲し、そのまま楽譜にします。</p></article>
       <article class="feature"><h3>Web 画面</h3>
         <p>ブラウザでファイルをドロップするだけ。YouTube などで再生している音を取り込んで解析することもできます
-          （ダウンロードはしません）。楽譜のプレビューと MusicXML / MIDI のダウンロード。</p></article>
+          （ダウンロードはしません）。楽譜のプレビュー、MIDI のその場での再生（楽譜の上をカーソルが進みます）、
+          MusicXML / MIDI のダウンロード。</p></article>
       <article class="feature"><h3>書き出し</h3>
         <p>MusicXML 4.0（MuseScore などで開けます）・MIDI・JSON。解析結果や編曲データを保存して作り直せます。</p></article>
     </div>
@@ -59,7 +62,8 @@
   <section id="demo" class="section">
     <h2>デモ</h2>
     <p class="hint">テスト用に合成した音源を、このページを作るたびに最新のプログラムで<strong>音声として解析</strong>し、楽譜にしたものです
-      （GitHub Actions で自動生成。音源分離は内蔵の簡易分離）。自分の音源を解析するには、下の「使い方」で PC にインストールしてください。</p>
+      （GitHub Actions で自動生成。音源分離は内蔵の簡易分離）。「楽譜を再生」で MIDI をブラウザ内の音源で鳴らせます。
+      自分の音源を解析するには、下の「使い方」で PC にインストールしてください。</p>
     <div class="tabs" id="demo-tabs" role="tablist"></div>
     <div class="card" id="demo-body">
       <p class="hint" id="demo-loading">デモを読み込んでいます…</p>

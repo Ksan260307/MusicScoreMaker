@@ -5,6 +5,9 @@
   python -I bench/fetch_datasets.py groove --tracks 120  # Magenta Groove MIDI Dataset: N beat performances
                                                         # (wav + MIDI) fetched from groove-v1.0.0.zip with HTTP
                                                         # range requests (the 5.1 GB archive is not downloaded)
+  python -I bench/fetch_datasets.py maestro --tracks 100  # MAESTRO v3.0.0 (CC BY-NC-SA 4.0): the first 60 s of N
+                                                        # piano performances (audio + MIDI) read from the 101 GB
+                                                        # maestro-v3.0.0.zip with HTTP range requests
   python -I bench/fetch_datasets.py demucs             # pretrained htdemucs weights (Meta)
 
 Everything is written below data/datasets/ (git-ignored). Archives are treated as
@@ -26,6 +29,8 @@ import urllib.request
 import zipfile
 import zlib
 from pathlib import Path, PurePosixPath
+
+import numpy as np
 
 ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
@@ -226,6 +231,28 @@ class RemoteZip:
             raise ValueError(f"size mismatch for {name}")
         return data
 
+    def read_prefix(self, name: str, n: int, chunk: int = 1 << 22) -> bytes:
+        """The first ``n`` bytes of a member, fetching only as much of the archive as that needs."""
+        method, cs, us, off = self.entries[name]
+        head = self._range(off, off + 29)
+        fnl, exl = struct.unpack("<HH", head[26:30])
+        start = off + 30 + fnl + exl
+        n = min(n, us)
+        if method == 0:
+            return self._range(start, start + n - 1)
+        if method != 8:
+            raise ValueError(f"unsupported compression {method} for {name}")
+        dec = zlib.decompressobj(-15)
+        out = bytearray()
+        pos = 0
+        while len(out) < n and pos < cs:
+            block = self._range(start + pos, start + min(cs, pos + chunk) - 1)
+            pos += len(block)
+            out += dec.decompress(block, n - len(out))
+            while dec.unconsumed_tail and len(out) < n:
+                out += dec.decompress(dec.unconsumed_tail, n - len(out))
+        return bytes(out[:n])
+
 
 def _select_groove(rows: list[dict], n: int) -> list[dict]:
     """Beat performances with audio, spread over styles and drummers (deterministic)."""
@@ -280,6 +307,83 @@ def fetch_groove(n_tracks: int) -> None:
     log(f"groove: {len(chosen)} performances in {out}")
 
 
+# ----------------------------------------------------------------------------- MAESTRO
+MAESTRO_URL = "https://storage.googleapis.com/magentadata/datasets/maestro/v3.0.0/maestro-v3.0.0.zip"
+MAESTRO_SECONDS = 60.0
+
+
+def _wav_prefix_to_mono(data: bytes, seconds: float) -> tuple[np.ndarray, int]:
+    """Decode the first ``seconds`` of a 16-bit PCM WAV from the start of its bytes (mono float32)."""
+    if data[:4] != b"RIFF" or data[8:12] != b"WAVE":
+        raise ValueError("not a RIFF/WAVE file")
+    p, fmt = 12, None
+    while p + 8 <= len(data):
+        cid, size = data[p:p + 4], struct.unpack("<I", data[p + 4:p + 8])[0]
+        if cid == b"fmt ":
+            fmt = struct.unpack("<HHIIHH", data[p + 8:p + 24])
+        elif cid == b"data":
+            if fmt is None:
+                raise ValueError("WAV data before its format")
+            tag, ch, sr, _, align, bits = fmt
+            if tag not in (1, 0xFFFE) or bits != 16 or ch < 1:
+                raise ValueError(f"unsupported WAV format {fmt}")
+            body = data[p + 8:p + 8 + min(size, int(seconds * sr) * align)]
+            body = body[:len(body) // align * align]
+            pcm = np.frombuffer(body, dtype="<i2").reshape(-1, ch).astype(np.float32) / 32768.0
+            return pcm.mean(axis=1), sr
+        p += 8 + size + (size & 1)
+    raise ValueError("no WAV data chunk")
+
+
+def _select_maestro(rows: list[dict], n: int) -> list[dict]:
+    """N performances spread evenly over the years and pieces (deterministic)."""
+    cands = sorted((r for r in rows if float(r.get("duration") or 0) >= MAESTRO_SECONDS + 10),
+                   key=lambda r: (r["year"], r["audio_filename"]))
+    if len(cands) <= n:
+        return cands
+    idx = np.unique(np.linspace(0, len(cands) - 1, n).round().astype(int))
+    return [cands[i] for i in idx]
+
+
+def fetch_maestro(n_tracks: int) -> None:
+    import csv
+
+    import soundfile as sf
+
+    out = DATA / "maestro"
+    have = sorted(p for p in out.glob("*") if (p / "audio.flac").exists())
+    if len(have) >= n_tracks:
+        log(f"{out} already has {len(have)} performances, skipping")
+        return
+    rz = RemoteZip(MAESTRO_URL)
+    meta = rz.read("maestro-v3.0.0/maestro-v3.0.0.csv").decode("utf-8")
+    chosen = _select_maestro(list(csv.DictReader(io.StringIO(meta))), n_tracks)
+    est = sum(min(rz.entries["maestro-v3.0.0/" + r["audio_filename"]][1],
+                  int(MAESTRO_SECONDS * 192000) + (1 << 22)) for r in chosen)
+    log(f"maestro: {len(chosen)} performances, about {est / 1e6:.0f} MB to read")
+    out.mkdir(parents=True, exist_ok=True)
+    for i, r in enumerate(chosen, 1):
+        rel = _safe_rel(r["audio_filename"])
+        if rel is None:
+            raise ValueError(f"unsafe member name {r['audio_filename']!r}")
+        d = out / rel.stem
+        if (d / "audio.flac").exists():
+            continue
+        d.mkdir(parents=True, exist_ok=True)
+        (d / "notes.mid").write_bytes(rz.read("maestro-v3.0.0/" + r["midi_filename"]))
+        # 16-bit stereo at up to 48 kHz: the WAV header plus 60 s fit in this many bytes
+        head = rz.read_prefix("maestro-v3.0.0/" + r["audio_filename"], int(MAESTRO_SECONDS * 192000) + (1 << 16))
+        y, sr = _wav_prefix_to_mono(head, MAESTRO_SECONDS)
+        tmp = d / "audio.part.flac"
+        sf.write(str(tmp), y, sr, subtype="PCM_16", format="FLAC")
+        (d / "info.json").write_text(json.dumps({**r, "excerpt_s": round(y.size / sr, 3)}, ensure_ascii=False),
+                                     encoding="utf-8")
+        tmp.replace(d / "audio.flac")
+        if i % 10 == 0:
+            log(f"  maestro {i}/{len(chosen)}")
+    log(f"maestro: {len(chosen)} performances in {out}")
+
+
 # ----------------------------------------------------------------------------- Demucs
 def fetch_demucs(model: str = "htdemucs") -> None:
     from demucs.pretrained import get_model
@@ -290,8 +394,8 @@ def fetch_demucs(model: str = "htdemucs") -> None:
 
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("what", choices=["guitarset", "babyslakh", "groove", "demucs", "all"])
-    ap.add_argument("--tracks", type=int, default=120)
+    ap.add_argument("what", choices=["guitarset", "babyslakh", "groove", "maestro", "demucs", "all"])
+    ap.add_argument("--tracks", type=int, default=None, help="groove: 120, maestro: 100 by default")
     a = ap.parse_args(argv)
     DATA.mkdir(parents=True, exist_ok=True)
     steps = ["demucs", "guitarset", "babyslakh", "groove"] if a.what == "all" else [a.what]
@@ -302,7 +406,9 @@ def main(argv: list[str] | None = None) -> int:
         elif s == "babyslakh":
             fetch_babyslakh()
         elif s == "groove":
-            fetch_groove(a.tracks)
+            fetch_groove(a.tracks or 120)
+        elif s == "maestro":
+            fetch_maestro(a.tracks or 100)
         elif s == "demucs":
             fetch_demucs()
     return 0

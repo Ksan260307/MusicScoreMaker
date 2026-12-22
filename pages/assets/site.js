@@ -5,7 +5,7 @@ const $ = (sel, root = document) => root.querySelector(sel);
 const KIND_LABELS = { melody: "メロディ", bass: "ベース", harmony: "伴奏", drums: "ドラム" };
 const CHORD_BARS = 16;
 
-const state = { manifest: null, demo: null, variant: null, osmd: null, token: 0 };
+const state = { manifest: null, demo: null, variant: null, osmd: null, token: 0, player: null };
 
 function h(tag, props = {}, ...kids) {
   const el = document.createElement(tag);
@@ -103,7 +103,10 @@ async function selectVariant(id) {
   const v = state.demo.variants.find((x) => x.id === id);
   state.variant = v;
   for (const b of document.querySelectorAll("#variants .variant")) b.classList.toggle("active", b.dataset.id === id);
+  if (state.player) { state.player.destroy(); state.player = null; }
+  state.osmd = null;
   const paper = h("div", { class: "paper", id: "osmd" }, h("div", { class: "fallback" }, "楽譜を読み込んでいます…"));
+  const playerBox = window.MsmMidi ? h("div", { class: "score-player" }) : null;
   fill($("#variant-body"),
     h("div", { class: "variant-info" }, h("p", {}, v.description),
       h("div", { class: "downloads" },
@@ -112,7 +115,11 @@ async function selectVariant(id) {
     h("div", { class: "chips" }, v.parts.map((p) => h("span", { class: "chip" }, h("strong", {}, p.name),
       h("span", { class: "muted" }, ` ${p.notation_label}・難易度 ${p.difficulty ?? "—"}${p.capo ? `・カポ ${p.capo}` : ""}`)))),
     v.warnings.length ? h("ul", { class: "warnings" }, v.warnings.map((w) => h("li", {}, w))) : null,
+    playerBox,
     paper);
+  if (playerBox) {  // the score's MIDI, synthesized in the browser; the cursor follows it on the score
+    state.player = window.MsmMidi.mount(playerBox, { source: v.midi, label: "楽譜を再生", getOsmd: () => state.osmd });
+  }
   await renderScore(v, paper);
 }
 

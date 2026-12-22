@@ -789,7 +789,8 @@ def fake_claude(monkeypatch):
             gens.append(gen)
             return gen
 
-        monkeypatch.setattr(claude_mod, "AnthropicGenerator", make)
+        monkeypatch.setattr(claude_mod, "make_generator",
+                            lambda backend, model, effort="high", max_tokens=64_000: make(model, effort, max_tokens))
         return gens
 
     return factory

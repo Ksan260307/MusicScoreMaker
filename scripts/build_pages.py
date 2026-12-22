@@ -41,6 +41,7 @@ from msm.synth import SongSpec, build_song  # noqa: E402
 from msm.theory import Key, TimeSignature  # noqa: E402
 
 PAGES = ROOT / "pages"
+PLAYER = ROOT / "msm" / "server" / "static" / "player.js"
 MARKER = ".msm-pages"  # marks an output folder this script may replace
 PartPicker = Callable[[AnalysisResult], "list[PartConfig] | None"]
 
@@ -105,6 +106,8 @@ DEMOS = [
                 suggested("melody", "guitar", "staff_tab", "ギター（メロディ）"), difficulty=3),
         Variant("guitar-5", "ギター 難易度 5", "演奏どおり（簡略化なし）",
                 suggested("melody", "guitar", "staff_tab", "ギター（メロディ）"), difficulty=5),
+        Variant("solo-3", "ソロギター", "メロディ・ベース・コードの音を 1 本のアコースティックギターで弾けるようにまとめた"
+                "五線譜＋TAB（難易度 3）", suggested("melody", "guitar", "solo", "ソロギター"), difficulty=3),
         Variant("ukulele", "ウクレレ コード譜", "コード進行をウクレレのコード譜（ダイアグラム付き）に",
                 suggested("chords", "ukulele", "chords"), difficulty=2),
     ]),
@@ -188,7 +191,7 @@ def build_demo(demo: Demo, out: Path, work: Path) -> dict:
         variants.append({"id": v.id, "label": v.label, "description": v.description,
                          "musicxml": f"demos/{demo.id}/{v.id}.musicxml", "midi": f"demos/{demo.id}/{v.id}.mid",
                          "measures": score.measure_count, "parts": [part_info(p) for p in score.parts],
-                         "warnings": list(score.warnings) + [f"{p.name}: {w}" for p in score.parts for w in p.warnings]})
+                         "warnings": list(score.warnings)})  # includes the parts' warnings
         log(f"    - {v.id}: {', '.join(p.name for p in score.parts)}")
     if not variants:
         raise RuntimeError(f"{demo.id}: no score could be made")
@@ -200,7 +203,7 @@ def build_demo(demo: Demo, out: Path, work: Path) -> dict:
 
 def render_index(out: Path, repo_url: str | None) -> None:
     html = (PAGES / "index.html").read_text(encoding="utf-8")
-    for asset in ("site.css", "site.js"):  # content-versioned URLs (no stale caches after a deploy)
+    for asset in ("site.css", "player.js", "site.js"):  # content-versioned URLs (no stale caches after a deploy)
         digest = hashlib.sha256((out / "assets" / asset).read_bytes()).hexdigest()[:12]
         html = html.replace(f'"assets/{asset}"', f'"assets/{asset}?v={digest}"')
     script = f'<script src="{OSMD_URL}" integrity="{OSMD_INTEGRITY}" crossorigin="anonymous" defer></script>'
@@ -231,6 +234,7 @@ def build_site(out: Path, only: list[str] | None = None, demos: list[Demo] | Non
             raise SystemExit(f"{out} は空ではなく、このスクリプトが作ったフォルダでもないため使えません")
         shutil.rmtree(out)
     shutil.copytree(PAGES, out, ignore=shutil.ignore_patterns("index.html"), dirs_exist_ok=True)
+    shutil.copy2(PLAYER, out / "assets" / "player.js")  # the Web UI's MIDI player, shared
     (out / MARKER).touch()
     (out / ".nojekyll").touch()
     log(f"Music Score Maker {__version__}: デモを作成しています（{len(demos)} 曲）")

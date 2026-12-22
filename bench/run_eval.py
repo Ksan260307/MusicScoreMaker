@@ -39,11 +39,17 @@ from msm.evaluation import event_prf  # noqa: E402
 from msm.model import NoteEvent  # noqa: E402
 
 STEM_CACHE = ROOT / "data" / "eval" / "stems"
-DATASETS = ("guitarset", "babyslakh", "groove")
+DATASETS = ("guitarset", "babyslakh", "groove", "maestro")  # "ytlike" (derived copies) on request
 
 
 def _safe(item_id: str) -> str:
     return item_id.replace("/", "__").replace("@", "_at_")
+
+
+def stem_key(item: ed.Item) -> str:
+    """Stem cache name: a YouTube-like copy shares its source's id but not its audio, so its stems are kept apart."""
+    yt = item.meta.get("ytlike")
+    return _safe(item.id) + (f"__yt-{yt['recipe']}" if yt else "")
 
 
 def _prf(p: PRF) -> dict:
@@ -122,6 +128,12 @@ def analysis_metrics(result, gt: ed.GroundTruth) -> dict:
                "separation": result.separation.get("engine"), "warnings": list(result.warnings),
                "tracks": [{"name": t.name, "kind": t.kind, "derived": t.derived, "engine": t.engine,
                            "notes": len(t.notes), "hits": len(t.drum_hits)} for t in result.tracks]}
+    # the analysis's own confidences: does a low value flag a wrong answer? (component_eval.py --calibration)
+    rh = result.rhythm or {}
+    for k, v in (("tempo_conf", rh.get("tempo_confidence")), ("meter_conf", rh.get("meter_confidence")),
+                 ("key_conf", result.key_confidence)):
+        if isinstance(v, (int, float)):
+            m[k] = round(float(v), 4)
     if gt.tempo:
         m["tempo_ref"] = round(gt.tempo, 2)
         m["tempo_ok"] = tempo_match(grid.tempo, gt.tempo)
@@ -366,6 +378,7 @@ def evaluate_item(item: ed.Item, out_dir: Path, levels: list[int], separation: s
 
     rec: dict = {"id": item.id, "dataset": item.dataset, "category": item.category, "offset": item.offset,
                  "meta": {k: v for k, v in item.meta.items() if k not in ("jams", "dir")}}
+    separation = item.meta.get("separation") or separation  # a YouTube-like copy names its source's setting
     t0 = time.perf_counter()
     gt = ed.load_gt(item)
     rec["meta"].update({k: v for k, v in item.meta.items() if k == "instruments"})
@@ -375,7 +388,7 @@ def evaluate_item(item: ed.Item, out_dir: Path, levels: list[int], separation: s
             result = AnalysisResult.load(apath)
             rec["reused"] = True
         else:
-            _STEM_PATH["path"] = STEM_CACHE / separation / f"{_safe(item.id)}.flac"
+            _STEM_PATH["path"] = STEM_CACHE / separation / f"{stem_key(item)}.flac"
             opts = AnalysisOptions(separation=separation, offset=item.offset, duration=item.duration)
             t1 = time.perf_counter()
             result = analyze(item.audio, opts)
@@ -631,6 +644,35 @@ def cmd_report(args) -> int:
     return 0 if summ else 1
 
 
+ITEM_METRICS = {  # per-item values for the paired comparison
+    "tempo_ok": lambda x: float(x["tempo_ok"]), "ts_ok": lambda x: float(x["ts_ok"]), "beat_f": lambda x: x["beat_f"],
+    "downbeat_f": lambda x: x["downbeat_f"], "key_score": lambda x: x["key_score"],
+    "chord_majmin": lambda x: x["chord_majmin"], "notes": lambda x: x["notes"]["f"], "bass": lambda x: x["bass"]["f"],
+    "drums_any": lambda x: x["drums_any"]["f"],
+}
+
+
+def paired_diffs(base: dict, after: dict, ids: list[str], key: str) -> list[tuple[str, float]]:
+    """(id, after - before) of one metric over the items where both runs have it."""
+    fn = ITEM_METRICS[key]
+    out = []
+    for i in ids:
+        try:
+            out.append((i, float(fn(after[i]["analysis"])) - float(fn(base[i]["analysis"]))))
+        except (KeyError, TypeError):
+            pass
+    return out
+
+
+def bootstrap_ci(diffs: list[float], n: int = 2000, seed: int = 0) -> tuple[float, float]:
+    """95% interval of the mean difference over items, by resampling the items."""
+    d = np.asarray(diffs, dtype=float)
+    if d.size < 2:
+        return (float(d.mean()), float(d.mean())) if d.size else (0.0, 0.0)
+    means = np.random.default_rng(seed).choice(d, size=(n, d.size), replace=True).mean(axis=1)
+    return float(np.percentile(means, 2.5)), float(np.percentile(means, 97.5))
+
+
 def compare_table(base: list[dict], after: list[dict], match: str | None = None, title: str = "") -> str:
     """Markdown table of the metrics before and after, over the items evaluated in both runs."""
     pat = re.compile(match) if match else None
@@ -642,17 +684,32 @@ def compare_table(base: list[dict], after: list[dict], match: str | None = None,
     for g in [g for g in sb if ":" not in g]:
         lines += [f"### {title or g} ({len([i for i in ids if b_by[i]['dataset'] == g])} 件)", "",
                   "| 指標 | 改修前 | 改修後 | 差 |", "|---|---|---|---|"]
+        g_ids = [i for i in ids if b_by[i]["dataset"] == g and "analysis" in b_by[i] and "analysis" in a_by[i]]
+        moved = {}
         for key, label in ROWS:
             vb, va = sb[g].get(key), sa[g].get(key)
             if vb is None and va is None:
                 continue
             diff = "—" if vb is None or va is None else f"{100 * (va - vb):+.1f}"
+            if key in ITEM_METRICS and diff != "—":
+                d = paired_diffs(b_by, a_by, g_ids, key)
+                if d and any(abs(x) > 1e-9 for _, x in d):
+                    lo, hi = bootstrap_ci([x for _, x in d])
+                    diff += f" [{100 * lo:+.1f}, {100 * hi:+.1f}]"
+                    moved[label.strip()] = sorted(d, key=lambda t: t[1])
             lines.append(f"| {label.strip()} | {_fmt(vb)} | {_fmt(va)} | {diff} |")
         for key, label in (("score_exceptions", "楽譜生成の例外"), ("score_xml_errors", "MusicXML 構造エラー"),
                            ("score_roundtrip_fail", "往復不一致")):
             lines.append(f"| {label} (/{sa[g]['score_builds']}) | {sb[g][key]} | {sa[g][key]} | "
                          f"{sa[g][key] - sb[g][key]:+d} |")
         lines.append("")
+        if moved:  # the items behind the changes: a gain on average can hide songs that got worse
+            lines.append("差の [ ] は曲を選び直したときの 95% 区間（ブートストラップ）。大きく動いた曲:")
+            for label, d in moved.items():
+                worse = [f"{i} {100 * x:+.0f}" for i, x in d[:3] if x < -1e-9]
+                better = [f"{i} {100 * x:+.0f}" for i, x in d[::-1][:3] if x > 1e-9]
+                lines.append(f"- {label}: 悪化 {', '.join(worse) or 'なし'} / 改善 {', '.join(better) or 'なし'}")
+            lines.append("")
     return "\n".join(lines)
 
 

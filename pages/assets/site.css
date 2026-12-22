@@ -110,3 +110,30 @@ ul.warnings { background: var(--warn-bg); border: 1px solid var(--warn-line); bo
   .hero { padding: 2.5rem 0 1.5rem; }
   .card { padding: 1rem; }
 }
+
+/* MIDI player (player.js) */
+.midi-player { border: 1px solid var(--line); border-radius: 10px; padding: .55rem .75rem; margin: .75rem 0;
+  background: var(--card); display: grid; gap: .4rem; }
+.midi-player .mp-row { display: flex; align-items: center; gap: .6rem; flex-wrap: wrap; }
+.midi-player .mp-sub { font-size: .85rem; color: var(--muted); }
+.midi-player .mp-label { font-size: .9rem; }
+.midi-player button { width: 2.4rem; height: 2.4rem; border-radius: 999px; border: 1px solid var(--line); padding: 0;
+  background: var(--card); color: var(--text); font: inherit; font-size: .95rem; cursor: pointer; line-height: 1; }
+.midi-player button.mp-play { background: var(--primary); color: var(--primary-ink); border-color: var(--primary); }
+.midi-player button:disabled { opacity: .45; cursor: default; }
+.midi-player button:hover:not(:disabled) { filter: brightness(1.08); }
+.midi-player button:focus-visible { outline: 2px solid var(--primary); outline-offset: 2px; }
+.midi-player .mp-seek { flex: 1 1 12rem; min-width: 8rem; accent-color: var(--primary); }
+.midi-player .mp-volume { width: 6rem; vertical-align: middle; accent-color: var(--primary); }
+.midi-player .mp-time { font-variant-numeric: tabular-nums; font-size: .88rem; color: var(--muted); min-width: 6.5rem; }
+.midi-player label { display: inline-flex; align-items: center; gap: .3rem; white-space: nowrap; }
+.midi-player select { font: inherit; padding: .1rem .25rem; border-radius: 6px; border: 1px solid var(--line);
+  background: var(--card); color: var(--text); }
+.midi-player .mp-status { color: var(--muted); }
+.midi-player .mp-parts { display: flex; flex-wrap: wrap; gap: .35rem; }
+.midi-player .mp-part { border: 1px solid var(--line); border-radius: 999px; padding: .05rem .6rem; font-size: .82rem;
+  cursor: pointer; user-select: none; color: var(--muted); }
+.midi-player .mp-part input { margin: 0; accent-color: var(--primary); }
+.midi-player .mp-part.on { color: var(--text); border-color: var(--primary); }
+/* the score's player stays under the header while the cursor scrolls the score */
+.score-player.midi-player { position: sticky; top: var(--sticky-top, 4.2rem); z-index: 5; box-shadow: var(--shadow); }

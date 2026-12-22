@@ -146,6 +146,31 @@ def test_score_errors(pop_analysis, tmp_path, capsys, args, msg):
     assert msg in capsys.readouterr().err
 
 
+def test_score_with_edits(pop_analysis, tmp_path, capsys):
+    base = tmp_path / "base.json"
+    assert main(["score", str(pop_analysis), "-o", str(base), "--parts", "p1"]) == 0
+    first = json.loads(base.read_text(encoding="utf-8"))["parts"][0]["voices"][0]["events"][0]
+    ops = [{"op": "update_note", "part": "p1", "tick": first["tick"], "pitch": first["pitches"][0],
+            "to_pitch": first["pitches"][0] + 2}, {"op": "set_meta", "title": "編集済み"}]
+    edits = tmp_path / "edits.json"
+    edits.write_text(json.dumps(ops), encoding="utf-8")
+    out = tmp_path / "edited.json"
+    assert main(["score", str(pop_analysis), "-o", str(out), "--parts", "p1", "--edits", str(edits)]) == 0
+    d = json.loads(out.read_text(encoding="utf-8"))
+    assert d["title"] == "編集済み" and d["edits"] == ops
+    assert d["parts"][0]["voices"][0]["events"][0]["pitches"] == [first["pitches"][0] + 2]
+    assert "手動の編集 2 件" in capsys.readouterr().out
+    # a score JSON saved with its edits works too (re-apply after changing nothing else)
+    again = tmp_path / "again.musicxml"
+    assert main(["score", str(pop_analysis), "-o", str(again), "--parts", "p1", "--edits", str(out)]) == 0
+    assert "編集済み" in again.read_text(encoding="utf-8")
+    edits.write_text(json.dumps([{"op": "set_chord", "tick": 0, "symbol": "Hm"}]), encoding="utf-8")
+    assert main(["score", str(pop_analysis), "-o", str(out), "--parts", "p1", "--edits", str(edits)]) == 2
+    assert "1 番目の編集" in capsys.readouterr().err
+    assert main(["score", str(pop_analysis), "-o", str(out), "--edits", str(tmp_path / "missing.json")]) == 2
+    assert "編集ファイルを読み込めません" in capsys.readouterr().err
+
+
 def test_score_bad_json(tmp_path, capsys):
     bad = tmp_path / "bad.json"
     bad.write_text("{}", encoding="utf-8")

@@ -4,6 +4,9 @@ A job owns a work directory (the uploaded file, built scores). Finished jobs kee
 :class:`AnalysisResult` in memory; the oldest finished jobs are dropped beyond ``max_jobs``.
 Cancelling works through the progress callback, which raises :class:`JobCancelled` at the next
 progress report of the analysis or of the arrangement stream.
+
+Claude's edit proposals for the score editor are small tasks of a job (:class:`AssistTask`): they run
+on their own thread (not behind an analysis in the pool) and are polled and cancelled the same way.
 """
 
 from __future__ import annotations
@@ -19,6 +22,7 @@ from pathlib import Path
 from typing import Any, Callable
 
 STATUSES = ("queued", "running", "done", "error", "cancelled")
+MAX_ASSISTS = 4  # Claude edit proposals kept per job (the newest)
 MARKER = ".msm-job"  # marks folders this manager created (and may delete)
 JOB_ID = re.compile(r"^[0-9a-f]{12}$")
 
@@ -30,7 +34,7 @@ class JobCancelled(Exception):
 @dataclass
 class Job:
     id: str
-    kind: str  # analysis | arrangement
+    kind: str  # analysis | arrangement | composition
     title: str
     dir: Path
     status: str = "queued"
@@ -46,7 +50,12 @@ class Job:
     usage: dict = field(default_factory=dict)
     warnings: list[str] = field(default_factory=list)
     scores: dict[str, Any] = field(default_factory=dict)  # score id -> Score (newest last)
+    edited: dict[str, str] = field(default_factory=dict)  # built score id -> id of its latest edited version
     cancel_requested: bool = False
+    unrefined: Any = None  # the analysis before Claude's touch-up (result is the touched-up one while it is used)
+    refine: dict = field(default_factory=dict)  # touch-up state: {"state": applied|original|failed|skipped, ...}
+    assists: dict[str, "AssistTask"] = field(default_factory=dict)  # Claude's edit proposals (newest last)
+    stage: str = ""  # composition: plan | write | check | revise | done
 
     @property
     def active(self) -> bool:
@@ -55,7 +64,27 @@ class Job:
     def summary(self) -> dict:
         return {"id": self.id, "kind": self.kind, "title": self.title, "status": self.status,
                 "message": self.message, "progress": round(self.progress, 4), "created": self.created,
-                "finished": self.finished, "error": self.error, "parent": self.parent}
+                "finished": self.finished, "error": self.error, "parent": self.parent,
+                **({"stage": self.stage} if self.stage else {})}
+
+
+@dataclass
+class AssistTask:
+    """Claude's proposal of edits to a score (the editor's "Claude に頼む")."""
+
+    id: str
+    score: str  # the built score the proposal is for
+    base_ops: int  # length of the edit list the proposal was made on
+    state: str = "running"  # running | done | failed | cancelled
+    message: str = "Claude に依頼しています…"
+    error: str | None = None
+    proposal: dict | None = None
+    cancel_requested: bool = False
+    created: float = field(default_factory=time.time)
+
+    def view(self) -> dict:
+        return {"id": self.id, "score": self.score, "base_ops": self.base_ops, "state": self.state,
+                "message": self.message, "error": self.error, "proposal": self.proposal}
 
 
 class JobManager:
@@ -206,20 +235,70 @@ class JobManager:
             self._pool.submit(task)
         return job
 
+    def new_assist(self, job: Job, score: str, base_ops: int) -> AssistTask:
+        """A new edit proposal of a job; one runs at a time (a running one is cancelled)."""
+        task = AssistTask(uuid.uuid4().hex[:10], score, base_ops)
+        with self._lock:
+            for t in job.assists.values():
+                if t.state == "running":
+                    t.cancel_requested = True
+            job.assists[task.id] = task
+            while len(job.assists) > MAX_ASSISTS:
+                del job.assists[next(iter(job.assists))]
+        return task
+
+    def run_assist(self, job: Job, task: AssistTask, work: Callable[[Callable[[str], None]], dict],
+                   errors: tuple[type[BaseException], ...] = ()) -> AssistTask:
+        """Run ``work(say)`` on its own thread; its result is the proposal. ``say`` raises when cancelled."""
+        def say(message: str) -> None:
+            if task.cancel_requested or job.cancel_requested:
+                raise JobCancelled()
+            task.message = message
+
+        def run() -> None:
+            try:
+                proposal = work(say)
+            except JobCancelled:
+                task.state, task.message = "cancelled", "中止しました"
+            except errors as e:  # noqa: B030 - tuple of exception types
+                task.state, task.error, task.message = "failed", str(e) or e.__class__.__name__, "失敗しました"
+            except Exception as e:  # noqa: BLE001 - unexpected: report, never crash the thread
+                task.state, task.message = "failed", "失敗しました"
+                task.error = f"予期しないエラーが発生しました（{e.__class__.__name__}: {e}）"
+            else:
+                if task.cancel_requested:
+                    task.state, task.message = "cancelled", "中止しました"
+                else:
+                    task.proposal, task.state, task.message = proposal, "done", "完了"
+
+        if self.inline:
+            run()
+        else:
+            threading.Thread(target=run, name="msm-assist", daemon=True).start()
+        return task
+
     def finish(self, job: Job, message: str = "完了") -> Job:
         """Mark a job that needed no background work (an uploaded result) as done."""
         job.status, job.progress, job.message, job.finished = "done", 1.0, message, time.time()
         return job
 
-    def store_score(self, job: Job, score) -> str:
-        sid = uuid.uuid4().hex[:10]
+    def store_score(self, job: Job, score, base: str | None = None) -> str:
+        """Keep a built score (or, with ``base``, the latest edited version of the built score ``base``)."""
+        sid = f"{base}-{uuid.uuid4().hex[:6]}" if base else uuid.uuid4().hex[:10]
         dropped = []
         with self._lock:  # requests run on several threads
+            if base:  # one edited version per built score: the previous one is replaced
+                prev = job.edited.get(base)
+                if prev is not None and job.scores.pop(prev, None) is not None:
+                    dropped.append(prev)
+                job.edited[base] = sid
             job.scores[sid] = score
             while len(job.scores) > self.max_scores:
                 old = next(iter(job.scores))
                 del job.scores[old]
                 dropped.append(old)
+            for b in [b for b, e in job.edited.items() if b not in job.scores or e not in job.scores]:
+                del job.edited[b]
         for old in dropped:
             for f in job.dir.glob(f"score-{old}.*"):
                 f.unlink(missing_ok=True)

@@ -21,6 +21,11 @@ def score_to_midi(score: Score, path: str | Path, include_chord_charts: bool = F
     meta.append(mido.MetaMessage("set_tempo", tempo=mido.bpm2tempo(score.tempo), time=0))
     ts = score.time_signature
     meta.append(mido.MetaMessage("time_signature", numerator=ts.numerator, denominator=ts.denominator, time=0))
+    now = 0
+    for s in score.sections:  # rehearsal marks as markers
+        if s.name:
+            meta.append(mido.MetaMessage("marker", text=s.name, time=s.tick * scale - now))
+            now = s.tick * scale
     meta.append(mido.MetaMessage("end_of_track", time=0))
     mid.tracks.append(meta)
     channel = 0
@@ -34,7 +39,9 @@ def score_to_midi(score: Score, path: str | Path, include_chord_charts: bool = F
             if channel == 9:
                 channel += 1
             channel = min(channel, 15)
-        voices = [v for v in part.voices if part.notation != "staff_tab" or v.staff == 1]
+        # a TAB staff under a staff repeats its notes: play the staff only
+        tab_copy = len(part.staves) > 1 and any(st.kind == "tab" for st in part.staves)
+        voices = [v for v in part.voices if not tab_copy or part.staves[v.staff - 1].kind != "tab"]
         msgs: list[tuple[int, int, mido.Message]] = []  # (abs tick, order, msg)
         for v in voices:
             for e in v.events:
@@ -52,6 +59,8 @@ def score_to_midi(score: Score, path: str | Path, include_chord_charts: bool = F
                         continue
                     msgs.append((a, 1, mido.Message("note_on", channel=ch, note=n, velocity=vel)))
                     msgs.append((b, 0, mido.Message("note_off", channel=ch, note=n, velocity=0)))
+        for t, syl in sorted(part.lyrics.items()):
+            msgs.append((t * scale, 0.5, mido.MetaMessage("lyrics", text=syl)))  # before its note_on
         tr = mido.MidiTrack()
         tr.append(mido.MetaMessage("track_name", name=part.name, time=0))
         if not drums:
